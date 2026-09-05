@@ -1,5 +1,6 @@
 import path from 'path';
 import fs from 'fs';
+import { createHash } from 'crypto';
 import { fileURLToPath } from 'url';
 import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
@@ -10,6 +11,7 @@ const __dirname = path.dirname(__filename);
 function pwaAssetInjectorPlugin() {
   return {
     name: 'pwa-asset-injector',
+    apply: 'build' as const,
     closeBundle() {
       const distDir = path.resolve(__dirname, 'dist');
       const swPath = path.resolve(distDir, 'sw.js');
@@ -37,6 +39,10 @@ function pwaAssetInjectorPlugin() {
       ];
       
       const allUrlsToCache = [...coreUrls, ...assetUrls];
+      const cacheRevision = createHash('sha256')
+        .update(allUrlsToCache.join('\n'))
+        .digest('hex')
+        .slice(0, 12);
       
       let swContent = fs.readFileSync(swPath, 'utf-8');
       
@@ -46,6 +52,10 @@ function pwaAssetInjectorPlugin() {
       const regex = /const urlsToCache = \[\s*[^\]]*\s*\];/;
       if (regex.test(swContent)) {
         swContent = swContent.replace(regex, urlsArrayStr);
+        swContent = swContent.replace(
+          /const CACHE_NAME = ['"][^'"]+['"];/,
+          `const CACHE_NAME = 'haevn-static-${cacheRevision}';`
+        );
         fs.writeFileSync(swPath, swContent, 'utf-8');
         console.log('Successfully injected PWA assets into dist/sw.js:', allUrlsToCache);
       } else {
@@ -65,6 +75,9 @@ export default defineConfig(({ mode }) => {
     server: {
       port: 3000,
       host: '0.0.0.0',
+      watch: {
+        ignored: ['**/android/**', '**/execution/media/**', '**/.firebase/**']
+      }
     },
     plugins: [react(), pwaAssetInjectorPlugin()],
     resolve: {

@@ -7,27 +7,42 @@ import { motion } from 'framer-motion';
 interface WishlistViewProps {
   wishes: Wish[];
   currentUser: User;
-  onAddWish: (wishText: string) => void;
-  onFulfillWish: (wishId: string) => void;
-  onRejectWish: (wishId: string) => void;
-  onFindRecommendations: (wishId: string) => void;
+  onAddWish: (wishText: string) => void | Promise<void>;
+  onFulfillWish: (wishId: string) => void | Promise<void>;
+  onRejectWish: (wishId: string) => void | Promise<void>;
+  onFindRecommendations: (wishId: string) => void | Promise<void>;
   onAddRecommendedVideo: (data: { url: string, title: string }) => void;
 }
 
 const WishlistView: React.FC<WishlistViewProps> = (props) => {
   const { wishes, currentUser, onAddWish } = props;
   const [newWishText, setNewWishText] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState('');
 
-  const handleAddWishSubmit = (e: React.FormEvent) => {
+  const handleAddWishSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (newWishText.trim()) {
-      onAddWish(newWishText.trim());
-      setNewWishText('');
+    const wishText = newWishText.trim();
+    if (wishText) {
+      setIsSubmitting(true);
+      setSubmitError('');
+      try {
+        await onAddWish(wishText);
+        setNewWishText('');
+      } catch (error) {
+        setSubmitError(error instanceof Error ? error.message : 'Your wish could not be saved.');
+      } finally {
+        setIsSubmitting(false);
+      }
     }
   };
 
-  const pendingWishes = useMemo(() => wishes.filter(w => w.status === 'pending'), [wishes]);
-  const fulfilledWishes = useMemo(() => wishes.filter(w => w.status === 'fulfilled'), [wishes]);
+  const visibleWishes = useMemo(() => currentUser.role === 'child'
+    ? wishes.filter(wish => (wish.authorId || wish.author.id) === currentUser.id)
+    : wishes,
+  [wishes, currentUser.id, currentUser.role]);
+  const pendingWishes = useMemo(() => visibleWishes.filter(w => w.status === 'pending'), [visibleWishes]);
+  const fulfilledWishes = useMemo(() => visibleWishes.filter(w => w.status === 'fulfilled'), [visibleWishes]);
 
   return (
     <div className="max-w-4xl mx-auto pb-24 md:pb-8">
@@ -69,19 +84,21 @@ const WishlistView: React.FC<WishlistViewProps> = (props) => {
               type="text"
               value={newWishText}
               onChange={(e) => setNewWishText(e.target.value)}
+              disabled={isSubmitting}
               placeholder="e.g. videos about sea turtles"
               className="w-full px-4 py-3 bg-white/90 dark:bg-gray-800/90 rounded-2xl border border-purple-200 dark:border-purple-800/60 focus:border-purple-500 focus:ring-2 focus:ring-purple-200 focus:outline-none transition text-sm text-gray-800 dark:text-gray-100 shadow-inner placeholder-gray-400"
             />
             <button
               type="submit"
-              disabled={!newWishText.trim()}
+              disabled={!newWishText.trim() || isSubmitting}
               className="bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700 text-white p-3 rounded-2xl shadow-md shadow-purple-500/30 transition-transform active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed flex-shrink-0"
               aria-label="Make a wish"
               title="Make a wish"
             >
-              <SendIcon className="w-5 h-5" />
+              {isSubmitting ? <span className="text-sm font-bold">Saving…</span> : <SendIcon className="w-5 h-5" />}
             </button>
           </form>
+          {submitError && <p role="alert" className="mt-3 text-sm font-semibold text-red-600 dark:text-red-400">{submitError}</p>}
         </motion.div>
       )}
 
@@ -93,7 +110,7 @@ const WishlistView: React.FC<WishlistViewProps> = (props) => {
         {pendingWishes.length > 0 ? (
           <div className="space-y-4">
             {pendingWishes.map(wish => (
-              <WishCard key={wish.id} wish={wish} userRole={currentUser.role} {...props} />
+              <WishCard key={wish.id} wish={wish} userRole={currentUser.role} currentUserId={currentUser.id} {...props} />
             ))}
           </div>
         ) : (
@@ -111,7 +128,7 @@ const WishlistView: React.FC<WishlistViewProps> = (props) => {
         {fulfilledWishes.length > 0 ? (
           <div className="space-y-4">
             {fulfilledWishes.map(wish => (
-              <WishCard key={wish.id} wish={wish} userRole={currentUser.role} {...props} />
+              <WishCard key={wish.id} wish={wish} userRole={currentUser.role} currentUserId={currentUser.id} {...props} />
             ))}
           </div>
         ) : (

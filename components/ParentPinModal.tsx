@@ -1,205 +1,86 @@
-import React, { useState, useEffect } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
+import React, { useRef, useState } from 'react';
 import { CloseIcon } from './icons';
 
 interface ParentPinModalProps {
-    mode: 'setup' | 'verify' | 'change';
-    onSuccess: (pin: string) => Promise<boolean | void> | boolean | void;
-    onCancel: () => void;
-    title?: string;
+  mode: 'setup' | 'verify' | 'change';
+  onSuccess: (pin: string) => Promise<boolean | void> | boolean | void;
+  onCancel: () => void;
+  title?: string;
 }
 
 const ParentPinModal: React.FC<ParentPinModalProps> = ({ mode, onSuccess, onCancel, title }) => {
-    const [pin, setPin] = useState('');
-    const [confirmPin, setConfirmPin] = useState('');
-    const [error, setError] = useState('');
-    const [isVerifying, setIsVerifying] = useState(false);
-    const [step, setStep] = useState<'enter' | 'confirm'>(mode === 'verify' ? 'enter' : 'enter');
+  const [pin, setPin] = useState('');
+  const [confirmation, setConfirmation] = useState('');
+  const [confirming, setConfirming] = useState(false);
+  const [error, setError] = useState('');
+  const [pending, setPending] = useState(false);
+  const pendingRef = useRef(false);
+  const value = confirming ? confirmation : pin;
+  const update = (next: string) => {
+    if (pendingRef.current) return;
+    const digits = next.replace(/\D/g, '').slice(0, 6);
+    if (confirming) setConfirmation(digits);
+    else setPin(digits);
+    setError('');
+  };
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (pendingRef.current || value.length < 4) return;
+    if (mode !== 'verify' && !confirming) {
+      setConfirming(true);
+      return;
+    }
+    if (confirming && confirmation !== pin) {
+      setError('PINs do not match. Try again.');
+      setConfirmation('');
+      return;
+    }
+    pendingRef.current = true;
+    setPending(true);
+    setError('');
+    try {
+      const accepted = await onSuccess(pin);
+      if (accepted === false) {
+        setError('Incorrect PIN. Please try again.');
+        setPin('');
+        setConfirmation('');
+        setConfirming(false);
+      }
+    } catch (error) {
+      setError(error instanceof Error ? error.message : 'The PIN could not be saved or verified. Try again.');
+    } finally {
+      pendingRef.current = false;
+      setPending(false);
+    }
+  };
 
-    const getTitle = () => {
-        if (title) return title;
-        switch (mode) {
-            case 'setup': return 'Set Your Parent PIN';
-            case 'verify': return 'Enter Parent PIN';
-            case 'change': return 'Change Parent PIN';
-        }
-    };
-
-    const getSubtitle = () => {
-        switch (mode) {
-            case 'setup': return 'This PIN protects parent-only features';
-            case 'verify': return 'Enter your 4-digit PIN to continue';
-            case 'change': return step === 'enter' ? 'Enter your new PIN' : 'Confirm your new PIN';
-        }
-    };
-
-    const handleDigitClick = (digit: string) => {
-        if (isVerifying) return;
-        if (step === 'confirm') {
-            if (confirmPin.length < 4) {
-                setConfirmPin(prev => prev + digit);
-                setError('');
-            }
-        } else {
-            if (pin.length < 4) {
-                setPin(prev => prev + digit);
-                setError('');
-            }
-        }
-    };
-
-    const handleBackspace = () => {
-        if (isVerifying) return;
-        if (step === 'confirm') {
-            setConfirmPin(prev => prev.slice(0, -1));
-        } else {
-            setPin(prev => prev.slice(0, -1));
-        }
-        setError('');
-    };
-
-    const handleClear = () => {
-        if (isVerifying) return;
-        if (step === 'confirm') {
-            setConfirmPin('');
-        } else {
-            setPin('');
-        }
-        setError('');
-    };
-
-    // Auto-submit when PIN reaches 4 digits
-    useEffect(() => {
-        let isCancelled = false;
-        const checkAutoSubmit = async () => {
-            if (mode === 'verify' && pin.length === 4 && !isVerifying) {
-                setIsVerifying(true);
-                try {
-                    const result = await onSuccess(pin);
-                    if (result === false && !isCancelled) {
-                        setError('Incorrect PIN. Please try again.');
-                        setPin('');
-                    }
-                } catch (e) {
-                    if (!isCancelled) {
-                        setError('Verification failed. Try again.');
-                        setPin('');
-                    }
-                } finally {
-                    if (!isCancelled) setIsVerifying(false);
-                }
-            } else if ((mode === 'setup' || mode === 'change') && step === 'enter' && pin.length === 4) {
-                setStep('confirm');
-            } else if ((mode === 'setup' || mode === 'change') && step === 'confirm' && confirmPin.length === 4 && !isVerifying) {
-                if (pin === confirmPin) {
-                    setIsVerifying(true);
-                    try {
-                        await onSuccess(pin);
-                    } finally {
-                        if (!isCancelled) setIsVerifying(false);
-                    }
-                } else {
-                    setError('PINs do not match. Try again.');
-                    setConfirmPin('');
-                }
-            }
-        };
-        checkAutoSubmit();
-        return () => { isCancelled = true; };
-    }, [pin, confirmPin, mode, step, onSuccess]);
-
-    const currentPin = step === 'confirm' ? confirmPin : pin;
-
-    return (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex justify-center items-center p-4 animate-fade-in">
-            <motion.div
-                initial={{ scale: 0.9, opacity: 0 }}
-                animate={{ scale: 1, opacity: 1 }}
-                exit={{ scale: 0.9, opacity: 0 }}
-                className="bg-white dark:bg-gray-900 rounded-3xl shadow-2xl w-full max-w-sm p-6 relative"
-            >
-                {mode !== 'setup' && (
-                    <button
-                        onClick={onCancel}
-                        className="absolute top-4 right-4 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 transition-colors"
-                        aria-label="Close"
-                    >
-                        <CloseIcon />
-                    </button>
-                )}
-
-                <div className="text-center mb-6">
-                    <div className="text-4xl mb-2">🔐</div>
-                    <h2 className="text-xl font-bold text-gray-800 dark:text-white">{getTitle()}</h2>
-                    <p className="text-gray-500 dark:text-gray-400 text-sm mt-1">{getSubtitle()}</p>
-                </div>
-
-                {/* PIN Display */}
-                <div className="flex justify-center space-x-4 mb-6">
-                    {[0, 1, 2, 3].map((i) => (
-                        <div
-                            key={i}
-                            className={`w-12 h-14 flex items-center justify-center rounded-xl text-2xl font-bold transition-all
-                                ${currentPin.length > i
-                                    ? 'bg-indigo-500 text-white scale-105'
-                                    : 'bg-gray-100 dark:bg-gray-700 text-gray-300'
-                                }`}
-                        >
-                            {currentPin.length > i ? '●' : ''}
-                        </div>
-                    ))}
-                </div>
-
-                {/* Error Message */}
-                {error && (
-                    <div className="mb-4 p-3 bg-red-100 dark:bg-red-900/30 text-red-600 dark:text-red-400 rounded-xl text-sm text-center font-medium">
-                        {error}
-                    </div>
-                )}
-
-                {/* Number Pad */}
-                <div className="grid grid-cols-3 gap-3 mb-4">
-                    {['1', '2', '3', '4', '5', '6', '7', '8', '9', '', '0', ''].map((digit, index) => (
-                        digit !== '' ? (
-                            <button
-                                key={index}
-                                onClick={() => handleDigitClick(digit)}
-                                className="h-14 text-2xl font-bold bg-gray-100 dark:bg-gray-700 text-gray-800 dark:text-white rounded-xl hover:bg-gray-200 dark:hover:bg-gray-600 active:scale-95 transition-all"
-                            >
-                                {digit}
-                            </button>
-                        ) : (
-                            <div key={index}></div>
-                        )
-                    ))}
-                </div>
-
-                {/* Action Buttons */}
-                <div className="flex space-x-3">
-                    <button
-                        onClick={handleClear}
-                        disabled={currentPin.length === 0}
-                        className="flex-1 py-3 text-sm font-semibold bg-gray-200 dark:bg-gray-700 text-gray-600 dark:text-gray-300 rounded-xl hover:bg-gray-300 dark:hover:bg-gray-600 transition-all disabled:opacity-50"
-                    >
-                        Clear
-                    </button>
-                    <button
-                        onClick={handleBackspace}
-                        disabled={currentPin.length === 0}
-                        className="flex-1 py-3 text-sm font-semibold bg-orange-100 dark:bg-orange-900/30 text-orange-600 dark:text-orange-400 rounded-xl hover:bg-orange-200 dark:hover:bg-orange-900/50 transition-all disabled:opacity-50"
-                    >
-                        ← Back
-                    </button>
-                </div>
-
-                {mode === 'setup' && (
-                    <p className="text-xs text-gray-400 text-center mt-4">
-                        You'll need this PIN to access parent features
-                    </p>
-                )}
-            </motion.div>
+  return (
+    <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex justify-center items-center p-4">
+      <form onSubmit={submit} role="dialog" aria-modal="true" aria-labelledby="parent-pin-title"
+        className="bg-white dark:bg-gray-900 rounded-3xl shadow-2xl w-full max-w-sm p-6 relative max-h-[90dvh] overflow-y-auto">
+        {mode !== 'setup' && <button type="button" onClick={onCancel} disabled={pending} aria-label="Close"
+          className="absolute top-3 right-3 p-3 text-gray-500"><CloseIcon /></button>}
+        <h2 id="parent-pin-title" className="text-xl font-bold text-center mb-2">{title || (mode === 'verify' ? 'Enter Parent PIN' : 'Set Your Parent PIN')}</h2>
+        <p className="text-center text-sm text-gray-500 mb-4">{confirming ? 'Confirm your new PIN' : 'Enter a 4–6 digit parent PIN'}</p>
+        <label htmlFor="parent-pin" className="sr-only">{confirming ? 'Confirm parent PIN' : 'Parent PIN'}</label>
+        <input id="parent-pin" type="password" inputMode="numeric" autoComplete="off" maxLength={6}
+          value={value} onChange={event => update(event.target.value)} disabled={pending}
+          className="w-full rounded-xl bg-gray-100 dark:bg-gray-800 p-3 mb-4 text-center text-2xl tracking-[.4em]" />
+        {error && <p role="alert" className="mb-4 rounded-xl bg-red-100 p-3 text-sm text-red-700">{error}</p>}
+        <div className="grid grid-cols-3 gap-2 mb-3">
+          {['1','2','3','4','5','6','7','8','9'].map(digit => <button key={digit} type="button" disabled={pending}
+            onClick={() => update(value + digit)} className="min-h-12 text-2xl rounded-xl bg-gray-100 dark:bg-gray-800">{digit}</button>)}
+          <button type="button" disabled={pending || !value} onClick={() => update('')} className="min-h-12 rounded-xl bg-gray-100 dark:bg-gray-800">Clear</button>
+          <button type="button" disabled={pending} onClick={() => update(value + '0')} className="min-h-12 text-2xl rounded-xl bg-gray-100 dark:bg-gray-800">0</button>
+          <button type="button" disabled={pending || !value} onClick={() => update(value.slice(0, -1))} className="min-h-12 rounded-xl bg-gray-100 dark:bg-gray-800">Back</button>
         </div>
-    );
+        {confirming && <button type="button" disabled={pending} onClick={() => { setConfirming(false); setConfirmation(''); setError(''); }} className="w-full py-2 text-sm underline">Choose a different PIN</button>}
+        <button type="submit" disabled={pending || value.length < 4} className="w-full min-h-12 rounded-xl bg-indigo-600 text-white font-bold disabled:opacity-50">
+          {pending ? 'Please wait…' : mode === 'verify' ? 'Unlock Parent View' : confirming ? 'Save PIN' : 'Continue'}
+        </button>
+      </form>
+    </div>
+  );
 };
 
 export default ParentPinModal;

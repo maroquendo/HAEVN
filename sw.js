@@ -1,7 +1,7 @@
 // A simple service worker for PWA functionality
 
 // HAEVN Service Worker - Offline First
-const CACHE_NAME = 'haevn-cache-v2';
+const CACHE_NAME = 'haevn-static-v3';
 const urlsToCache = [
   '/',
   '/index.html',
@@ -30,56 +30,78 @@ self.addEventListener('activate', event => {
           }
         })
       );
-    })
+    }).then(() => self.clients.claim())
   );
 });
 
 self.addEventListener('fetch', event => {
-  event.respondWith(
-    caches.match(event.request)
-      .then(response => {
-        // Cache hit - return response
-        if (response) {
-          return response;
+  if (event.request.method !== 'GET') return;
+  const url = new URL(event.request.url);
+  if (
+    url.origin !== self.location.origin
+    || url.pathname.startsWith('/api/')
+    || url.pathname.startsWith('/media/')
+    || event.request.headers.has('authorization')
+  ) return;
+
+  if (event.request.mode === 'navigate') {
+    event.respondWith(fetch(event.request).catch(() => caches.match('./index.html')));
+    return;
+  }
+
+  if (url.pathname.includes('/assets/')) {
+    event.respondWith(
+      caches.match(event.request).then(cached => cached || fetch(event.request).then(response => {
+        if (response.ok && response.type === 'basic') {
+          void caches.open(CACHE_NAME).then(cache => cache.put(event.request, response.clone()));
         }
-        return fetch(event.request).then(
-          function (response) {
-            // Check if we received a valid response
-            if (!response || response.status !== 200 || response.type !== 'basic') {
-              return response;
-            }
-
-            // Clone the response
-            var responseToCache = response.clone();
-
-            caches.open(CACHE_NAME)
-              .then(function (cache) {
-                cache.put(event.request, responseToCache);
-              });
-
-            return response;
-          }
-        ).catch(() => {
-          // If fetch fails (offline), try to return a fallback or the index page
-          if (event.request.mode === 'navigate') {
-            return caches.match('/index.html');
-          }
-        });
-      })
-  );
+        return response;
+      }))
+    );
+  }
 });
 
 // Listen for push notifications
 self.addEventListener('push', event => {
-  const data = event.data ? event.data.json() : { title: "New Notification", body: "Something new happened!" };
+  let payload = {};
+  try {
+    payload = event.data ? event.data.json() : {};
+  } catch {
+    payload = {};
+  }
+  const notification = payload.notification || {};
+  const data = payload.data || {};
+  const title = notification.title || payload.title || 'HAEVN';
 
   const options = {
-    body: data.body,
-    icon: 'https://www.gstatic.com/images/branding/product/1x/gtech_moviestudio_128dp.png', // Default icon
-    badge: 'https://www.gstatic.com/images/branding/product/1x/gtech_moviestudio_64dp.png' // Icon for notification bar
+    body: notification.body || payload.body || 'Something new happened.',
+    icon: notification.image || '/apple-touch-icon.png',
+    badge: '/apple-touch-icon.png',
+    data
   };
 
   event.waitUntil(
-    self.registration.showNotification(data.title, options)
+    self.registration.showNotification(title, options)
+  );
+});
+
+self.addEventListener('notificationclick', event => {
+  event.notification.close();
+  let target = self.location.origin;
+  try {
+    const requestedTarget = new URL(event.notification.data?.link || '/', self.location.origin);
+    if (requestedTarget.origin === self.location.origin) target = requestedTarget.toString();
+  } catch {
+    // Malformed and cross-origin links fall back to the application root.
+  }
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clients => {
+      const existing = clients.find(client => client.url.startsWith(self.location.origin));
+      if (existing) {
+        void existing.navigate(target);
+        return existing.focus();
+      }
+      return self.clients.openWindow(target);
+    })
   );
 });

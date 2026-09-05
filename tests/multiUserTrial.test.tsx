@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import React from 'react';
-import { render, screen, fireEvent, cleanup } from '@testing-library/react';
+import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
 import FamilyView from '../components/FamilyView';
 import AddVideoForm from '../components/AddVideoForm';
 import { Family, User } from '../types';
@@ -68,7 +68,6 @@ describe('HAEVN Multi-User Trial & Click Audit', () => {
         id: 'family_123',
         name: 'Smith',
         members: [parentMom, grandpaJoe, uncleBob, childTimmy, childSarah],
-        pin: '0000', // Parent bypass PIN
         avatarUrl: 'https://ui-avatars.com/api/?name=Smith',
         ownerId: 'parent_mom',
         sharingRules: {
@@ -111,11 +110,10 @@ describe('HAEVN Multi-User Trial & Click Audit', () => {
             // Tab elements
             const treeTab = screen.getByRole('button', { name: /tree/i });
             const rulesTab = screen.getByRole('button', { name: /sharing rules/i });
-            const sandboxTab = screen.getByRole('button', { name: /pin sandbox/i });
 
             expect(treeTab).toBeDefined();
             expect(rulesTab).toBeDefined();
-            expect(sandboxTab).toBeDefined();
+            expect(screen.queryByRole('button', { name: /pin sandbox/i })).toBeNull();
 
             // Initial view is tree, should render "Mom" and "Timmy"
             expect(screen.getAllByText('Mom')[0]).toBeDefined();
@@ -125,11 +123,6 @@ describe('HAEVN Multi-User Trial & Click Audit', () => {
             fireEvent.click(rulesTab);
             expect(screen.getByText(/sharing permission grid/i)).toBeDefined();
             expect(screen.queryByText('Add Member')).toBeNull();
-
-            // Click PIN Sandbox tab
-            fireEvent.click(sandboxTab);
-            expect(screen.getByText(/pin verification sandbox/i)).toBeDefined();
-            expect(screen.queryByText(/sharing permission grid/i)).toBeNull();
 
             // Click back to Tree tab
             fireEvent.click(treeTab);
@@ -286,8 +279,8 @@ describe('HAEVN Multi-User Trial & Click Audit', () => {
         });
     });
 
-    describe('Audit 4: PIN sandbox diagnostics', () => {
-        it('should display child PIN logs and identify PINs correctly in the sandbox text box', () => {
+    describe('Audit 4: Secure child credentials', () => {
+        it('does not expose stored PIN values or a client-side credential sandbox', async () => {
             render(
                 <FamilyView
                     family={mockFamily}
@@ -302,29 +295,66 @@ describe('HAEVN Multi-User Trial & Click Audit', () => {
                 />
             );
 
-            // Navigate to Sandbox
-            const sandboxTab = screen.getByRole('button', { name: /pin sandbox/i });
-            fireEvent.click(sandboxTab);
+            // Even a legacy-shaped fixture containing PIN properties must never
+            // render those secrets or offer an in-browser credential matcher.
+            expect(screen.queryByRole('button', { name: /pin sandbox/i })).toBeNull();
+            expect(screen.queryByPlaceholderText(/enter pin code/i)).toBeNull();
+            expect(screen.queryByText('123456')).toBeNull();
+            expect(screen.queryByText('654321')).toBeNull();
+            expect(screen.queryByText('0000')).toBeNull();
 
-            // PIN logs list should render child PINs
-            expect(screen.getByText('123456')).toBeDefined(); // Timmy's PIN
-            expect(screen.getByText('654321')).toBeDefined(); // Sarah's PIN
+            // Child management describes the server-backed reset behavior
+            // without revealing the current credential.
+            fireEvent.click(screen.getByText('Timmy'));
+            expect(await screen.findByText(/Your child can sign in using their name and PIN/i)).toBeDefined();
+            expect(screen.getByRole('button', { name: /reset pin/i })).toBeDefined();
+            expect(screen.queryByText('123456')).toBeNull();
+        });
 
-            // Interactive sandbox input field
-            const sandboxInput = screen.getByPlaceholderText(/enter pin code/i);
+        it('shows a server-issued child PIN only in the one-time creation modal', async () => {
+            mockAddMember.mockResolvedValueOnce({
+                id: 'child_avery',
+                name: 'Avery',
+                avatarUrl: 'https://ui-avatars.com/api/?name=Avery',
+                role: 'child',
+                status: 'active',
+                relationship: 'Child',
+                joinPin: '246810'
+            });
 
-            // 1. Test parent PIN code
-            fireEvent.change(sandboxInput, { target: { value: '0000' } });
-            expect(screen.getByText('Matches: Parent Bypass PIN')).toBeDefined();
-            expect(screen.getByText('Unlocks parental settings & dashboard view override')).toBeDefined();
+            render(
+                <FamilyView
+                    family={mockFamily}
+                    currentUser={parentMom}
+                    onAddMember={mockAddMember}
+                    onEditMember={mockEditMember}
+                    onRemoveMember={mockRemoveMember}
+                    onResetPin={mockResetPin}
+                    onSuspendChild={mockSuspendChild}
+                    onUnsuspendChild={mockUnsuspendChild}
+                    onUpdateSharingRules={mockUpdateSharingRules}
+                />
+            );
 
-            // 2. Test Timmy's PIN code
-            fireEvent.change(sandboxInput, { target: { value: '123456' } });
-            expect(screen.getByText('Matches: Timmy')).toBeDefined();
+            fireEvent.click(screen.getByRole('button', { name: /add member/i }));
+            fireEvent.change(screen.getByPlaceholderText(/name \(e\.g\. Timmy/i), {
+                target: { value: 'Avery' }
+            });
+            fireEvent.click(screen.getByRole('button', { name: /create pin account/i }));
 
-            // 3. Test invalid PIN code
-            fireEvent.change(sandboxInput, { target: { value: '999999' } });
-            expect(screen.getByText('No matching user or parent PIN found')).toBeDefined();
+            await waitFor(() => {
+                expect(screen.getByText('Child Access Ready')).toBeDefined();
+            });
+            expect(mockAddMember).toHaveBeenCalledWith('Avery', 'child', undefined, 'Child');
+            expect(screen.getByText(/exact name/i).textContent).toContain('Avery');
+            expect(screen.getByText(/shown only once/i)).toBeDefined();
+            expect(screen.getByText('246810')).toBeDefined();
+            expect(screen.getByRole('button', { name: /copy name \+ pin/i })).toBeDefined();
+
+            fireEvent.click(screen.getByRole('button', { name: /^close$/i }));
+            await waitFor(() => {
+                expect(screen.queryByText('246810')).toBeNull();
+            });
         });
     });
 });

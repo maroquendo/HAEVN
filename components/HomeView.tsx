@@ -1,5 +1,5 @@
 import React, { useMemo } from 'react';
-import { Video, User } from '../types';
+import { Video, User, getVideoPlaybackState } from '../types';
 import VideoCard from './VideoCard';
 import { motion } from 'framer-motion';
 
@@ -7,7 +7,7 @@ interface HomeViewProps {
   videos: Video[];
   onSelectVideo: (video: Video) => void;
   currentUser: User;
-  onDeleteVideo: (videoId: string) => void;
+  onDeleteVideo: (videoId: string, video?: Video) => void;
   searchQuery?: string;
 }
 
@@ -31,7 +31,7 @@ const HomeView: React.FC<HomeViewProps> = ({ videos, onSelectVideo, currentUser,
     let list = currentUser.role === 'parent'
       ? videos
       : videos.filter(video =>
-          video.recipients.some(recipient => recipient.id === currentUser.id)
+          (video.recipientIds || video.recipients.map(recipient => recipient.id)).includes(currentUser.id)
         );
 
     if (searchQuery.trim()) {
@@ -45,7 +45,7 @@ const HomeView: React.FC<HomeViewProps> = ({ videos, onSelectVideo, currentUser,
     return list;
   }, [videos, currentUser, searchQuery]);
 
-  const unseenCount = recommendedVideos.filter(v => v.status === 'unseen').length;
+  const unseenCount = recommendedVideos.filter(v => getVideoPlaybackState(v, currentUser).status === 'unseen').length;
 
   return (
     <div className="max-w-7xl mx-auto pb-24 md:pb-8">
@@ -84,8 +84,8 @@ const HomeView: React.FC<HomeViewProps> = ({ videos, onSelectVideo, currentUser,
           animate="show"
           className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5"
         >
-          {recommendedVideos.map(video => (
-            <motion.div key={video.id} variants={item}>
+          {recommendedVideos.map((video, index) => (
+            <motion.div key={`${video.id}:${video.url}:${index}`} variants={item}>
               <VideoCard video={video} onSelect={onSelectVideo} currentUser={currentUser} onDelete={onDeleteVideo} />
             </motion.div>
           ))}

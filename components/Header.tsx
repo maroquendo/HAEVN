@@ -36,13 +36,20 @@ const Header: React.FC<HeaderProps> = ({
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const handleClickOutside = (event: MouseEvent) => {
+    const handleClickOutside = (event: PointerEvent) => {
       if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
         setIsMenuOpen(false);
       }
     };
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setIsMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', handleClickOutside);
+    document.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('pointerdown', handleClickOutside);
+      document.removeEventListener('keydown', handleEscape);
+    };
   }, [menuRef]);
 
   const isParent = currentUser?.role === 'parent';
@@ -53,7 +60,7 @@ const Header: React.FC<HeaderProps> = ({
       <div className="glass-panel mx-auto max-w-7xl rounded-2xl sm:rounded-3xl shadow-lg border border-white/30 dark:border-white/10 px-3 sm:px-5 py-2.5 flex items-center justify-between gap-3">
         
         {/* Left: Brand Logo */}
-        <div className="flex items-center gap-2 flex-shrink-0 cursor-pointer select-none">
+        <div className="flex items-center gap-2 flex-shrink-0 select-none">
           <div className="text-brand-600 dark:text-brand-400">
             <HaevnLogo className="h-7 sm:h-8 drop-shadow-sm transition-transform hover:scale-105" />
           </div>
@@ -67,6 +74,7 @@ const Header: React.FC<HeaderProps> = ({
             </span>
             <input
               type="text"
+              aria-label="Search videos"
               value={searchQuery}
               onChange={(e) => onSearchChange?.(e.target.value)}
               placeholder="Search for fun videos..."
@@ -141,6 +149,8 @@ const Header: React.FC<HeaderProps> = ({
               onClick={() => setIsMenuOpen(!isMenuOpen)}
               className="flex items-center gap-2 p-1 rounded-full hover:bg-black/5 dark:hover:bg-white/10 transition-colors focus:outline-none ring-2 ring-transparent focus:ring-brand-400"
               aria-label="Open user menu"
+              aria-expanded={isMenuOpen}
+              aria-haspopup="true"
               title="Open user menu"
             >
               {currentUser ? (
@@ -161,7 +171,7 @@ const Header: React.FC<HeaderProps> = ({
                   animate={{ opacity: 1, scale: 1, y: 0 }}
                   exit={{ opacity: 0, scale: 0.95, y: -10 }}
                   transition={{ duration: 0.15 }}
-                  className="absolute right-0 mt-2.5 w-64 glass-panel rounded-2xl shadow-2xl py-2 z-40 border border-white/20 dark:border-white/10 overflow-hidden"
+                  className="absolute right-0 mt-2.5 w-64 max-h-[calc(100dvh-6rem)] overflow-y-auto glass-panel rounded-2xl shadow-2xl py-2 z-40 border border-white/20 dark:border-white/10"
                 >
                   {currentUser && (
                     <div className="px-4 py-3 border-b border-gray-100 dark:border-gray-700/80 bg-gray-50/70 dark:bg-gray-800/70">
@@ -204,21 +214,35 @@ const Header: React.FC<HeaderProps> = ({
                         <span>🔐</span> Change Parent PIN
                       </button>
                     )}
-                    <button
-                      onClick={() => { onSwitchProfile(); setIsMenuOpen(false); }}
-                      className="w-full text-left px-4 py-2 text-xs font-medium text-gray-700 dark:text-gray-300 hover:bg-brand-50 dark:hover:bg-gray-700/50 transition-colors flex items-center gap-2"
-                      title="Go back to profile selection"
-                    >
-                      <span>🔄</span> Switch Profile
-                    </button>
-                    <div className="my-1 border-t border-gray-100 dark:border-gray-700/60" />
-                    <button
-                      onClick={() => { onLogout(); setIsMenuOpen(false); }}
-                      className="w-full text-left px-4 py-2 text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20 transition-colors flex items-center gap-2"
-                      title="Sign out of your family account"
-                    >
-                      <span>🚪</span> Sign Out
-                    </button>
+                    {isInChildView ? (
+                      onSwitchToParentView && (
+                        <button
+                          onClick={() => { onSwitchToParentView(); setIsMenuOpen(false); }}
+                          className="w-full text-left px-4 py-2 text-xs font-semibold text-purple-700 dark:text-purple-300 hover:bg-purple-50 dark:hover:bg-purple-900/20 transition-colors flex items-center gap-2"
+                          title="Verify the parent PIN to leave child preview"
+                        >
+                          <span>🔒</span> Exit with Parent PIN
+                        </button>
+                      )
+                    ) : (
+                      <>
+                        <button
+                          onClick={() => { onSwitchProfile(); setIsMenuOpen(false); }}
+                          className="w-full text-left px-4 py-2 text-xs font-medium text-gray-700 dark:text-gray-300 hover:bg-brand-50 dark:hover:bg-gray-700/50 transition-colors flex items-center gap-2"
+                          title="Go back to profile selection"
+                        >
+                          <span>🔄</span> Switch Profile
+                        </button>
+                        <div className="my-1 border-t border-gray-100 dark:border-gray-700/60" />
+                        <button
+                          onClick={() => { onLogout(); setIsMenuOpen(false); }}
+                          className="w-full text-left px-4 py-2 text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20 transition-colors flex items-center gap-2"
+                          title="Sign out of your family account"
+                        >
+                          <span>🚪</span> Sign Out
+                        </button>
+                      </>
+                    )}
                   </div>
                 </motion.div>
               )}

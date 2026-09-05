@@ -10,6 +10,7 @@ import WishCard from '../components/WishCard';
 import ParentPinModal from '../components/ParentPinModal';
 import LockedScreenView from '../components/LockedScreenView';
 import SubscriptionsView from '../components/SubscriptionsView';
+import ChildLoginView from '../components/ChildLoginView';
 import { User, Video, ReactionType, Family, ParentalControls } from '../types';
 
 // Mock test data
@@ -44,7 +45,6 @@ const mockFamily: Family = {
   id: 'family_123',
   name: 'Marcial Family',
   members: [mockParent, mockChild1, mockChild2],
-  pin: '0000',
   avatarUrl: 'https://ui-avatars.com/api/?name=Family',
   ownerId: mockParent.id,
   sharingRules: {
@@ -203,7 +203,7 @@ describe('HAEVN Comprehensive UI & Functionality Map Tests', () => {
       expect(onViewChange).toHaveBeenCalledWith('family');
     });
 
-    it('hides Family and Settings tabs when viewing as child', () => {
+    it('hides family administration but lets children configure their device', () => {
       const onViewChange = vi.fn();
       render(
         <Sidebar
@@ -219,7 +219,7 @@ describe('HAEVN Comprehensive UI & Functionality Map Tests', () => {
       expect(screen.getByText('Home')).toBeDefined();
       expect(screen.getByText('History')).toBeDefined();
       expect(screen.queryByText('Family')).toBeNull();
-      expect(screen.queryByText('Settings')).toBeNull();
+      expect(screen.getByText('Settings')).toBeDefined();
     });
   });
 
@@ -278,7 +278,7 @@ describe('HAEVN Comprehensive UI & Functionality Map Tests', () => {
   });
 
   describe('5. Wishlist & AI Suggestions', () => {
-    it('renders wish card with AI recommendation, YouTube search, and Approve/Reject buttons for parent', () => {
+    it('renders wish card with AI recommendation, YouTube search, and Approve/Reject buttons for parent', async () => {
       const onFindRecommendations = vi.fn();
       const onFulfillWish = vi.fn();
       const onRejectWish = vi.fn();
@@ -307,10 +307,12 @@ describe('HAEVN Comprehensive UI & Functionality Map Tests', () => {
       expect(onFindRecommendations).toHaveBeenCalledWith('wish_1');
 
       const approveBtn = screen.getByTitle('Approve this wish and move it to fulfilled');
+      await waitFor(() => expect(approveBtn).toHaveProperty('disabled', false));
       fireEvent.click(approveBtn);
       expect(onFulfillWish).toHaveBeenCalledWith('wish_1');
 
       const rejectBtn = screen.getByTitle('Reject this wish');
+      await waitFor(() => expect(rejectBtn).toHaveProperty('disabled', false));
       fireEvent.click(rejectBtn);
       expect(onRejectWish).toHaveBeenCalledWith('wish_1');
     });
@@ -331,6 +333,7 @@ describe('HAEVN Comprehensive UI & Functionality Map Tests', () => {
       fireEvent.click(screen.getByText('2'));
       fireEvent.click(screen.getByText('3'));
       fireEvent.click(screen.getByText('4'));
+      fireEvent.click(screen.getByRole('button', { name: 'Unlock Parent View' }));
 
       await waitFor(() => {
         expect(onSuccess).toHaveBeenCalledWith('1234');
@@ -351,6 +354,7 @@ describe('HAEVN Comprehensive UI & Functionality Map Tests', () => {
       fireEvent.click(screen.getByText('9'));
       fireEvent.click(screen.getByText('9'));
       fireEvent.click(screen.getByText('9'));
+      fireEvent.click(screen.getByRole('button', { name: 'Unlock Parent View' }));
 
       await waitFor(() => {
         expect(screen.getByText('Incorrect PIN. Please try again.')).toBeDefined();
@@ -365,6 +369,43 @@ describe('HAEVN Comprehensive UI & Functionality Map Tests', () => {
 
       const { container } = render(<LockedScreenView reason="schedule" />);
       expect(screen.getByText("It's Rest Time!")).toBeDefined();
+    });
+  });
+
+  describe('8. Child Login View with Parent-Created Name & PIN', () => {
+    it('verifies child credentials and triggers login success with session persistence', async () => {
+      const onLoginSuccess = vi.fn();
+      const verifyCredentials = vi.fn().mockResolvedValue({
+        user: mockChild1,
+        familyId: 'family_123'
+      });
+
+      render(
+        <ChildLoginView
+          onLoginSuccess={onLoginSuccess}
+          onBackToParentLogin={vi.fn()}
+          verifyCredentials={verifyCredentials}
+        />
+      );
+
+      // Enter the exact name created by the parent
+      const firstNameInput = screen.getByPlaceholderText('e.g. Annabella');
+      fireEvent.change(firstNameInput, { target: { value: 'Annabella' } });
+
+      // Enter the code, then explicitly unlock
+      fireEvent.click(screen.getByText('1'));
+      fireEvent.click(screen.getByText('2'));
+      fireEvent.click(screen.getByText('3'));
+      fireEvent.click(screen.getByText('4'));
+      fireEvent.click(screen.getByRole('button', { name: 'Unlock My Account' }));
+
+      await waitFor(() => {
+        expect(verifyCredentials).toHaveBeenCalledWith({
+          firstName: 'Annabella',
+          pin: '1234'
+        });
+        expect(onLoginSuccess).toHaveBeenCalledWith(mockChild1, 'family_123');
+      });
     });
   });
 });

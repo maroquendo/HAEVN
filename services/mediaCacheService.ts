@@ -1,21 +1,15 @@
-/**
- * HAEVN Media Cache & Offline Storage Service
- * 
- * Manages on-device offline video storage for iPad (Safari), Android, and desktop browsers.
- * Enforces automatic LRU (Least Recently Used) eviction and 7-day TTL cleanup to ensure
- * the cache NEVER consumes excessive storage on the user's device.
- */
-
+/** Scoped, bounded offline video storage for Safari, Android, and desktop. */
 const DB_NAME = 'haevn_media_cache_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NAME = 'cached_videos';
 
-// Configurable Storage Quota
-export const MAX_CACHE_BYTES = 500 * 1024 * 1024; // 500 MB maximum storage cap
-export const MAX_CACHE_VIDEOS = 15; // Maximum 15 videos cached at a time
-export const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days expiration
+export const MAX_CACHE_BYTES = 500 * 1024 * 1024;
+export const MAX_CACHE_VIDEOS = 15;
+export const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface CachedVideoEntry {
+    cacheKey: string;
+    accessScope: string;
     videoId: string;
     title: string;
     blob: Blob;
@@ -32,259 +26,217 @@ export interface CacheStats {
     usagePercent: number;
 }
 
-// Open or initialize IndexedDB
-const openDatabase = (): Promise<IDBDatabase> => {
-    return new Promise((resolve, reject) => {
-        if (!('indexedDB' in window)) {
-            reject(new Error('IndexedDB is not supported in this browser.'));
-            return;
+let cacheEpoch = 0;
+const removedKeyVersions = new Map<string, number>();
+const cacheKeyFor = (accessScope: string, videoId: string): string => `${accessScope}\0${videoId}`;
+const isExpired = (entry: CachedVideoEntry, now = Date.now()): boolean =>
+    !Number.isFinite(entry.cachedAt) || now - entry.cachedAt >= CACHE_TTL_MS;
+
+const openDatabase = (): Promise<IDBDatabase> => new Promise((resolve, reject) => {
+    if (!('indexedDB' in window)) {
+        reject(new Error('Offline storage is not available in this browser.'));
+        return;
+    }
+    const request = indexedDB.open(DB_NAME, DB_VERSION);
+    let settled = false;
+    const fail = (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timeout);
+        reject(error);
+    };
+    // An old Safari tab or denied storage must not indefinitely block streaming.
+    const timeout = window.setTimeout(() => fail(new Error('Offline storage did not open.')), 5_000);
+    request.onblocked = () => fail(new Error('Close older HAEVN tabs to update offline storage.'));
+    request.onerror = () => fail(request.error);
+    request.onupgradeneeded = event => {
+        const db = request.result;
+        if ((event as IDBVersionChangeEvent).oldVersion < 2 && db.objectStoreNames.contains(STORE_NAME)) {
+            db.deleteObjectStore(STORE_NAME);
         }
+        if (!db.objectStoreNames.contains(STORE_NAME)) {
+            const store = db.createObjectStore(STORE_NAME, { keyPath: 'cacheKey' });
+            store.createIndex('accessScope', 'accessScope');
+            store.createIndex('lastAccessedAt', 'lastAccessedAt');
+            store.createIndex('cachedAt', 'cachedAt');
+        }
+    };
+    request.onsuccess = () => {
+        if (settled) { request.result.close(); return; }
+        settled = true;
+        window.clearTimeout(timeout);
+        request.result.onversionchange = () => request.result.close();
+        resolve(request.result);
+    };
+});
 
-        const request = indexedDB.open(DB_NAME, DB_VERSION);
-
-        request.onupgradeneeded = (event) => {
-            const db = (event.target as IDBOpenDBRequest).result;
-            if (!db.objectStoreNames.contains(STORE_NAME)) {
-                const store = db.createObjectStore(STORE_NAME, { keyPath: 'videoId' });
-                store.createIndex('lastAccessedAt', 'lastAccessedAt', { unique: false });
-                store.createIndex('cachedAt', 'cachedAt', { unique: false });
-            }
-        };
-
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error);
+/** A request succeeding is not a committed write: quota errors can still abort. */
+const transact = async <T>(
+    mode: IDBTransactionMode,
+    action: (store: IDBObjectStore, result: (value: T) => void) => void
+): Promise<T> => {
+    const db = await openDatabase();
+    return new Promise<T>((resolve, reject) => {
+        let value: T;
+        let tx: IDBTransaction | undefined;
+        try {
+            tx = db.transaction(STORE_NAME, mode);
+            tx.oncomplete = () => { db.close(); resolve(value); };
+            tx.onabort = () => { db.close(); reject(tx?.error || new Error('Offline storage write was canceled.')); };
+            action(tx.objectStore(STORE_NAME), result => { value = result; });
+        } catch (error) {
+            try { tx?.abort(); } catch { /* already finished */ }
+            db.close();
+            reject(error);
+        }
     });
-};
-
-/**
- * Cache a video by downloading its clean stream into IndexedDB
- */
-export const cacheVideo = async (videoId: string, streamUrl: string, title: string): Promise<string> => {
-    try {
-        // 1. Fetch the media stream as a Blob
-        const response = await fetch(streamUrl, {
-            mode: 'cors',
-            headers: { 'Accept': 'video/mp4,video/*;q=0.9,*/*;q=0.8' }
-        });
-
-        if (!response.ok) {
-            throw new Error(`Failed to fetch video stream: HTTP ${response.status}`);
-        }
-
-        const blob = await response.blob();
-        const mimeType = blob.type || 'video/mp4';
-        const sizeBytes = blob.size;
-        const now = Date.now();
-
-        const entry: CachedVideoEntry = {
-            videoId,
-            title,
-            blob,
-            mimeType,
-            sizeBytes,
-            cachedAt: now,
-            lastAccessedAt: now
-        };
-
-        // 2. Perform LRU eviction if needed before writing
-        await evictCacheIfNeeded(sizeBytes);
-
-        // 3. Save to IndexedDB
-        const db = await openDatabase();
-        await new Promise<void>((resolve, reject) => {
-            const tx = db.transaction(STORE_NAME, 'readwrite');
-            const store = tx.objectStore(STORE_NAME);
-            const req = store.put(entry);
-
-            req.onsuccess = () => resolve();
-            req.onerror = () => reject(req.error);
-        });
-
-        return URL.createObjectURL(blob);
-    } catch (error) {
-        console.warn(`[MediaCache] Failed to cache video ${videoId}:`, error);
-        throw error;
-    }
-};
-
-/**
- * Get an offline playable blob URL for a cached video
- */
-export const getCachedVideoUrl = async (videoId: string): Promise<string | null> => {
-    try {
-        const db = await openDatabase();
-        const entry = await new Promise<CachedVideoEntry | null>((resolve, reject) => {
-            const tx = db.transaction(STORE_NAME, 'readwrite');
-            const store = tx.objectStore(STORE_NAME);
-            const req = store.get(videoId);
-
-            req.onsuccess = () => {
-                const result = req.result as CachedVideoEntry | undefined;
-                if (result) {
-                    // Update last accessed time for LRU tracking
-                    result.lastAccessedAt = Date.now();
-                    store.put(result);
-                    resolve(result);
-                } else {
-                    resolve(null);
-                }
-            };
-            req.onerror = () => reject(req.error);
-        });
-
-        if (entry && entry.blob) {
-            return URL.createObjectURL(entry.blob);
-        }
-        return null;
-    } catch (error) {
-        console.warn(`[MediaCache] Could not retrieve cached video ${videoId}:`, error);
-        return null;
-    }
-};
-
-/**
- * Check if a video is available offline
- */
-export const isVideoCached = async (videoId: string): Promise<boolean> => {
-    try {
-        const db = await openDatabase();
-        return await new Promise<boolean>((resolve) => {
-            const tx = db.transaction(STORE_NAME, 'readonly');
-            const store = tx.objectStore(STORE_NAME);
-            const req = store.count(videoId);
-            req.onsuccess = () => resolve(req.result > 0);
-            req.onerror = () => resolve(false);
-        });
-    } catch (e) {
-        return false;
-    }
-};
-
-/**
- * Delete a specific cached video
- */
-export const removeCachedVideo = async (videoId: string): Promise<void> => {
-    try {
-        const db = await openDatabase();
-        await new Promise<void>((resolve, reject) => {
-            const tx = db.transaction(STORE_NAME, 'readwrite');
-            const store = tx.objectStore(STORE_NAME);
-            const req = store.delete(videoId);
-            req.onsuccess = () => resolve();
-            req.onerror = () => reject(req.error);
-        });
-    } catch (e) {
-        console.warn(`[MediaCache] Error removing video ${videoId}:`, e);
-    }
-};
-
-/**
- * Clear all cached video files
- */
-export const clearAllMediaCache = async (): Promise<void> => {
-    try {
-        const db = await openDatabase();
-        await new Promise<void>((resolve, reject) => {
-            const tx = db.transaction(STORE_NAME, 'readwrite');
-            const store = tx.objectStore(STORE_NAME);
-            const req = store.clear();
-            req.onsuccess = () => resolve();
-            req.onerror = () => reject(req.error);
-        });
-        console.log('[MediaCache] Media cache completely cleared.');
-    } catch (e) {
-        console.warn('[MediaCache] Error clearing cache:', e);
-    }
-};
-
-/**
- * Calculate total cache usage statistics
- */
-export const getCacheStorageStats = async (): Promise<CacheStats> => {
-    try {
-        const db = await openDatabase();
-        const entries = await new Promise<CachedVideoEntry[]>((resolve, reject) => {
-            const tx = db.transaction(STORE_NAME, 'readonly');
-            const store = tx.objectStore(STORE_NAME);
-            const req = store.getAll();
-            req.onsuccess = () => resolve(req.result || []);
-            req.onerror = () => reject(req.error);
-        });
-
-        const totalBytes = entries.reduce((acc, curr) => acc + (curr.sizeBytes || 0), 0);
-        const totalVideos = entries.length;
-        const formattedSize = formatBytes(totalBytes);
-        const usagePercent = Math.min(100, Math.round((totalBytes / MAX_CACHE_BYTES) * 100));
-
-        return {
-            totalBytes,
-            totalVideos,
-            formattedSize,
-            usagePercent
-        };
-    } catch (e) {
-        return {
-            totalBytes: 0,
-            totalVideos: 0,
-            formattedSize: '0 MB',
-            usagePercent: 0
-        };
-    }
-};
-
-/**
- * LRU & TTL Eviction Algorithm
- * Automatically deletes oldest / expired videos when approaching storage quota
- */
-export const evictCacheIfNeeded = async (incomingBytes: number = 0): Promise<void> => {
-    try {
-        const db = await openDatabase();
-        const entries = await new Promise<CachedVideoEntry[]>((resolve, reject) => {
-            const tx = db.transaction(STORE_NAME, 'readonly');
-            const store = tx.objectStore(STORE_NAME);
-            const req = store.getAll();
-            req.onsuccess = () => resolve(req.result || []);
-            req.onerror = () => reject(req.error);
-        });
-
-        if (entries.length === 0) return;
-
-        const now = Date.now();
-        let totalBytes = entries.reduce((acc, curr) => acc + (curr.sizeBytes || 0), 0);
-
-        // 1. Evict expired entries older than 7 days
-        const expired = entries.filter(e => (now - e.cachedAt) > CACHE_TTL_MS);
-        for (const exp of expired) {
-            await removeCachedVideo(exp.videoId);
-            totalBytes -= exp.sizeBytes;
-        }
-
-        // 2. If still exceeding MAX_CACHE_BYTES or MAX_CACHE_VIDEOS, evict LRU (Least Recently Used)
-        const remaining = entries
-            .filter(e => !expired.some(x => x.videoId === e.videoId))
-            .sort((a, b) => a.lastAccessedAt - b.lastAccessedAt); // Oldest accessed first
-
-        while (
-            remaining.length > 0 &&
-            (totalBytes + incomingBytes > MAX_CACHE_BYTES || remaining.length >= MAX_CACHE_VIDEOS)
-        ) {
-            const toEvict = remaining.shift();
-            if (toEvict) {
-                console.log(`[MediaCache] Auto-evicting LRU video: ${toEvict.title} (${formatBytes(toEvict.sizeBytes)})`);
-                await removeCachedVideo(toEvict.videoId);
-                totalBytes -= toEvict.sizeBytes;
-            }
-        }
-    } catch (e) {
-        console.warn('[MediaCache] Eviction check failed:', e);
-    }
 };
 
 const formatBytes = (bytes: number): string => {
     if (bytes === 0) return '0 MB';
     const mb = bytes / (1024 * 1024);
-    if (mb < 1) {
-        return `${(bytes / 1024).toFixed(1)} KB`;
+    return mb < 1 ? `${(bytes / 1024).toFixed(1)} KB` : `${mb.toFixed(1)} MB`;
+};
+const oversizedMediaError = (bytes: number): Error => new Error(
+    `Video is too large to cache (${formatBytes(bytes)}; maximum ${formatBytes(MAX_CACHE_BYTES)}).`
+);
+
+/** Eviction and the incoming put share one transaction, including across tabs. */
+const evictEntries = (
+    store: IDBObjectStore, entries: CachedVideoEntry[], incomingBytes: number, incomingKey?: string
+) => {
+    const now = Date.now();
+    const remaining = entries.filter(entry => {
+        if (isExpired(entry, now)) { store.delete(entry.cacheKey); return false; }
+        return entry.cacheKey !== incomingKey;
+    }).sort((a, b) => a.lastAccessedAt - b.lastAccessedAt);
+    let bytes = remaining.reduce((sum, entry) => sum + entry.sizeBytes, 0) + incomingBytes;
+    let count = remaining.length + (incomingKey || incomingBytes > 0 ? 1 : 0);
+    while (remaining.length && (bytes > MAX_CACHE_BYTES || count > MAX_CACHE_VIDEOS)) {
+        const entry = remaining.shift()!;
+        store.delete(entry.cacheKey);
+        bytes -= entry.sizeBytes;
+        count -= 1;
     }
-    return `${mb.toFixed(1)} MB`;
+};
+
+export const cacheVideo = async (
+    accessScope: string, videoId: string, streamUrl: string, title: string
+): Promise<string> => {
+    const cacheKey = cacheKeyFor(accessScope, videoId);
+    const epoch = cacheEpoch;
+    const keyVersion = removedKeyVersions.get(cacheKey) || 0;
+    const isInvalidated = () => epoch !== cacheEpoch || keyVersion !== (removedKeyVersions.get(cacheKey) || 0);
+    const response = await fetch(streamUrl, {
+        mode: 'cors', headers: { Accept: 'video/mp4,video/*;q=0.9,*/*;q=0.8' },
+    });
+    if (!response.ok) throw new Error(`Failed to fetch video stream: HTTP ${response.status}`);
+    const contentLength = Number(response.headers?.get('content-length'));
+    if (Number.isFinite(contentLength) && contentLength > MAX_CACHE_BYTES) {
+        await response.body?.cancel();
+        throw oversizedMediaError(contentLength);
+    }
+    const blob = await response.blob();
+    if (blob.size > MAX_CACHE_BYTES) throw oversizedMediaError(blob.size);
+    if (isInvalidated()) throw new Error('Offline download canceled because the cache was cleared.');
+    const now = Date.now();
+    const entry: CachedVideoEntry = {
+        cacheKey, accessScope, videoId, title, blob,
+        mimeType: blob.type || 'video/mp4', sizeBytes: blob.size,
+        cachedAt: now, lastAccessedAt: now,
+    };
+    await transact<void>('readwrite', store => {
+        if (isInvalidated()) throw new Error('Offline download canceled because the cache was cleared.');
+        const request = store.getAll();
+        request.onsuccess = () => {
+            if (isInvalidated()) { store.transaction.abort(); return; }
+            evictEntries(store, request.result, entry.sizeBytes, cacheKey);
+            store.put(entry);
+        };
+    });
+    return URL.createObjectURL(blob);
+};
+
+export const getCachedVideoUrl = async (accessScope: string, videoId: string): Promise<string | null> => {
+    const epoch = cacheEpoch;
+    const cacheKey = cacheKeyFor(accessScope, videoId);
+    const keyVersion = removedKeyVersions.get(cacheKey) || 0;
+    try {
+        const entry = await transact<CachedVideoEntry | null>('readwrite', (store, result) => {
+            const request = store.get(cacheKey);
+            request.onsuccess = () => {
+                const cached = request.result as CachedVideoEntry | undefined;
+                if (!cached || isExpired(cached)) {
+                    if (cached) store.delete(cacheKey);
+                    result(null);
+                    return;
+                }
+                cached.lastAccessedAt = Date.now();
+                store.put(cached);
+                result(cached);
+            };
+        });
+        if (epoch !== cacheEpoch || keyVersion !== (removedKeyVersions.get(cacheKey) || 0)) return null;
+        return entry?.blob ? URL.createObjectURL(entry.blob) : null;
+    } catch { return null; }
+};
+
+export const isVideoCached = async (accessScope: string, videoId: string): Promise<boolean> => {
+    try {
+        return await transact<boolean>('readwrite', (store, result) => {
+            const key = cacheKeyFor(accessScope, videoId);
+            const request = store.get(key);
+            request.onsuccess = () => {
+                const entry = request.result as CachedVideoEntry | undefined;
+                if (entry && isExpired(entry)) { store.delete(key); result(false); }
+                else result(Boolean(entry));
+            };
+        });
+    } catch { return false; }
+};
+
+export const removeCachedVideo = async (accessScope: string, videoId: string): Promise<void> => {
+    const key = cacheKeyFor(accessScope, videoId);
+    removedKeyVersions.set(key, (removedKeyVersions.get(key) || 0) + 1);
+    try { await transact<void>('readwrite', store => { store.delete(key); }); }
+    catch (error) { console.warn('[MediaCache] Could not remove cached video.', error); }
+};
+
+export const clearAllMediaCache = async (): Promise<void> => {
+    // Cancel downloads that started before sign-out, deletion, reset, or clear.
+    cacheEpoch += 1;
+    removedKeyVersions.clear();
+    await transact<void>('readwrite', store => { store.clear(); });
+};
+
+export const getCacheStorageStats = async (accessScope?: string): Promise<CacheStats> => {
+    try {
+        const entries = await transact<CachedVideoEntry[]>('readwrite', (store, result) => {
+            const request = store.getAll();
+            request.onsuccess = () => {
+                const now = Date.now();
+                result((request.result as CachedVideoEntry[]).filter(entry => {
+                    if (isExpired(entry, now)) { store.delete(entry.cacheKey); return false; }
+                    return !accessScope || entry.accessScope === accessScope;
+                }));
+            };
+        });
+        const totalBytes = entries.reduce((sum, entry) => sum + entry.sizeBytes, 0);
+        return {
+            totalBytes, totalVideos: entries.length, formattedSize: formatBytes(totalBytes),
+            usagePercent: Math.min(100, Math.round(totalBytes / MAX_CACHE_BYTES * 100)),
+        };
+    } catch {
+        return { totalBytes: 0, totalVideos: 0, formattedSize: '0 MB', usagePercent: 0 };
+    }
+};
+
+export const evictCacheIfNeeded = async (incomingBytes = 0, incomingCacheKey?: string): Promise<void> => {
+    if (!Number.isFinite(incomingBytes) || incomingBytes < 0 || incomingBytes > MAX_CACHE_BYTES) {
+        throw oversizedMediaError(incomingBytes);
+    }
+    await transact<void>('readwrite', store => {
+        const request = store.getAll();
+        request.onsuccess = () => evictEntries(store, request.result, incomingBytes, incomingCacheKey);
+    });
 };

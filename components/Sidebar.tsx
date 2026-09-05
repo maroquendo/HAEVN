@@ -23,14 +23,14 @@ const Sidebar: React.FC<SidebarProps> = ({ currentView, onViewChange, pendingWis
     { id: 'subscriptions', icon: SubscriptionsIcon, label: 'Subscriptions', notificationCount: 0, parentOnly: false },
     { id: 'wishlist', icon: WishlistIcon, label: 'Wishlist', notificationCount: pendingWishesCount, parentOnly: false },
     { id: 'family', icon: UserIcon, label: 'Family', notificationCount: 0, parentOnly: true },
-    { id: 'settings', icon: SettingsIcon, label: 'Settings', notificationCount: 0, parentOnly: true },
+    { id: 'settings', icon: SettingsIcon, label: 'Settings', notificationCount: 0, parentOnly: false },
   ];
 
   const visibleNavItems = navItems.filter(item => !item.parentOnly || userRole === 'parent');
 
   return (
-    <nav className="w-20 lg:w-60 glass-panel rounded-3xl shadow-lg border border-white/20 dark:border-white/10 m-4 mt-0 p-3 flex flex-col justify-between overflow-hidden transition-all duration-300">
-      <div className="space-y-1.5">
+    <nav aria-label="Main navigation" className="mobile-navigation fixed bottom-0 inset-x-0 z-30 glass-panel shadow-lg border border-white/20 dark:border-white/10 px-1 pt-1 sm:static sm:w-20 sm:shrink-0 lg:w-60 sm:rounded-3xl sm:m-4 sm:mt-0 sm:p-3 flex flex-col justify-between overflow-hidden">
+      <div className="flex sm:block sm:space-y-1.5">
         {visibleNavItems.map(item => {
           const isActive = currentView === item.id;
           return (
@@ -38,8 +38,10 @@ const Sidebar: React.FC<SidebarProps> = ({ currentView, onViewChange, pendingWis
               key={item.id}
               onClick={() => onViewChange(item.id as View)}
               title={item.label}
+              aria-label={item.label}
+              aria-current={isActive ? 'page' : undefined}
               className={clsx(
-                "flex items-center p-3 w-full rounded-2xl transition-all duration-200 relative group select-none",
+                "flex items-center justify-center px-1 py-2 min-h-12 sm:p-3 w-full rounded-2xl transition-all duration-200 relative group select-none",
                 isActive
                   ? "text-brand-600 dark:text-white font-bold"
                   : "text-gray-500 dark:text-gray-400 hover:text-gray-800 dark:hover:text-gray-200 hover:bg-white/40 dark:hover:bg-white/5"
@@ -53,14 +55,14 @@ const Sidebar: React.FC<SidebarProps> = ({ currentView, onViewChange, pendingWis
                   transition={{ type: "spring", stiffness: 500, damping: 35 }}
                 />
               )}
-              <div className="relative z-10 flex items-center justify-center lg:justify-start w-full">
+              <div className="relative z-10 flex flex-col sm:flex-row items-center justify-center lg:justify-start w-full">
                 <item.icon
                   className={clsx(
                     "w-5 h-5 transition-transform duration-200 group-hover:scale-110 flex-shrink-0",
                     isActive ? "text-brand-500 dark:text-brand-400" : "text-gray-500 dark:text-gray-400"
                   )}
                 />
-                <span className="ml-3.5 text-sm hidden lg:block truncate">{item.label}</span>
+                <span className="mt-1 text-[10px] sm:hidden lg:block lg:mt-0 lg:ml-3.5 lg:text-sm truncate max-w-full">{item.label}</span>
                 {item.notificationCount > 0 && (
                   <span className="absolute -top-1 -right-1 lg:top-1/2 lg:-translate-y-1/2 lg:right-1.5 bg-rose-500 text-white text-[10px] font-extrabold rounded-full h-5 min-w-[20px] px-1 flex items-center justify-center shadow-md ring-2 ring-white dark:ring-gray-900 animate-bounce">
                     {item.notificationCount}
@@ -73,7 +75,7 @@ const Sidebar: React.FC<SidebarProps> = ({ currentView, onViewChange, pendingWis
       </div>
 
       {parentalControls.isEnabled && (
-        <div className="mt-4 pt-3 border-t border-gray-100 dark:border-gray-800/80">
+        <div className="hidden sm:block mt-4 pt-3 border-t border-gray-100 dark:border-gray-800/80">
           <ScreenTimeTracker
             dailyWatchTime={dailyWatchTime}
             dailyTimeLimit={parentalControls.dailyTimeLimit}

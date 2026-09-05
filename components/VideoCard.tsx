@@ -1,22 +1,24 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Video, User } from '../types';
+import { Video, User, getVideoPlaybackState, getVideoSourceId } from '../types';
 import { MoreVerticalIcon, TrashIcon } from './icons';
 import { motion, AnimatePresence } from 'framer-motion';
-import clsx from 'clsx';
 
 interface VideoCardProps {
   video: Video;
   onSelect: (video: Video) => void;
   currentUser: User;
-  onDelete: (videoId: string) => void;
+  onDelete: (videoId: string, video?: Video) => void;
 }
 
 const VideoCard: React.FC<VideoCardProps> = ({ video, onSelect, currentUser, onDelete }) => {
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
 
-  // Use video's thumbnailUrl or YouTube fallback
-  const thumbnailUrl = video.thumbnailUrl || `https://img.youtube.com/vi/${video.id}/mqdefault.jpg`;
+  const sourceVideoId = getVideoSourceId(video);
+  const thumbnailUrl = video.thumbnailUrl || (video.platform === 'youtube'
+    ? `https://img.youtube.com/vi/${sourceVideoId}/mqdefault.jpg`
+    : 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%22640%22 height=%22360%22 viewBox=%220 0 640 360%22%3E%3Crect width=%22640%22 height=%22360%22 fill=%22%23111827%22/%3E%3Cpath d=%22M272 112v136l112-68z%22 fill=%22%23fff%22/%3E%3C/svg%3E');
+  const playback = getVideoPlaybackState(video, currentUser);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -30,7 +32,7 @@ const VideoCard: React.FC<VideoCardProps> = ({ video, onSelect, currentUser, onD
 
   const handleDeleteClick = (e: React.MouseEvent) => {
     e.stopPropagation();
-    onDelete(video.id);
+    onDelete(video.id, video);
     setIsMenuOpen(false);
   };
 
@@ -43,7 +45,10 @@ const VideoCard: React.FC<VideoCardProps> = ({ video, onSelect, currentUser, onD
   };
 
   const platformInfo = getPlatformLabel();
-  const watchPercent = video.totalDuration > 0 ? Math.round((video.watchDuration / video.totalDuration) * 100) : 0;
+  const playbackDuration = playback.totalDuration || video.totalDuration;
+  const watchPercent = playbackDuration > 0
+    ? Math.min(100, Math.round((playback.positionSeconds / playbackDuration) * 100))
+    : 0;
 
   return (
     <motion.div
@@ -51,8 +56,9 @@ const VideoCard: React.FC<VideoCardProps> = ({ video, onSelect, currentUser, onD
       whileHover={{ y: -6 }}
       transition={{ type: "spring", stiffness: 350, damping: 25 }}
     >
-      <div
-        className="cursor-pointer"
+      <button
+        type="button"
+        className="cursor-pointer w-full text-left rounded-2xl focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-500"
         onClick={() => onSelect(video)}
         title={`Watch "${video.title}"`}
       >
@@ -70,7 +76,7 @@ const VideoCard: React.FC<VideoCardProps> = ({ video, onSelect, currentUser, onD
             <span className={`text-[10px] font-extrabold text-white px-2 py-0.5 rounded-full shadow-sm ${platformInfo.color}`}>
               {platformInfo.label}
             </span>
-            {video.status === 'unseen' && (
+            {playback.status === 'unseen' && (
               <span className="bg-gradient-to-r from-rose-500 to-orange-500 text-white text-[10px] font-extrabold px-2 py-0.5 rounded-full shadow-sm">
                 NEW
               </span>
@@ -79,7 +85,7 @@ const VideoCard: React.FC<VideoCardProps> = ({ video, onSelect, currentUser, onD
 
           {/* Duration Badge */}
           <div className="absolute bottom-2.5 right-2.5 bg-black/75 backdrop-blur-md text-white text-[10px] font-bold px-2 py-0.5 rounded-lg shadow-sm font-mono">
-            {Math.floor(video.totalDuration / 60)}:{(video.totalDuration % 60).toString().padStart(2, '0')}
+            {Math.floor(video.totalDuration / 60)}:{Math.floor(video.totalDuration % 60).toString().padStart(2, '0')}
           </div>
 
           {/* Play Hover Overlay */}
@@ -92,7 +98,7 @@ const VideoCard: React.FC<VideoCardProps> = ({ video, onSelect, currentUser, onD
           </div>
 
           {/* Watch Progress Bottom Bar */}
-          {video.status === 'seen' && watchPercent < 100 && (
+          {playback.status !== 'unseen' && watchPercent < 100 && (
             <div className="absolute bottom-0 inset-x-0 h-1.5 bg-black/40">
               <div className="h-full bg-brand-500 rounded-r-full" style={{ width: `${watchPercent}%` }} />
             </div>
@@ -119,9 +125,13 @@ const VideoCard: React.FC<VideoCardProps> = ({ video, onSelect, currentUser, onD
             </div>
 
             {/* Status Pill */}
-            {video.status === 'seen' ? (
+            {playback.status === 'seen' ? (
               <span className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 px-2 py-0.5 rounded-full flex items-center gap-0.5">
                 <span>✓</span> Watched {watchPercent}%
+              </span>
+            ) : playback.status === 'in_progress' ? (
+              <span className="text-[10px] font-bold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 px-2 py-0.5 rounded-full">
+                Continue {watchPercent}%
               </span>
             ) : (
               <span className="text-[10px] font-bold text-brand-600 dark:text-brand-300 bg-brand-50 dark:bg-brand-950/40 px-2 py-0.5 rounded-full">
@@ -130,7 +140,7 @@ const VideoCard: React.FC<VideoCardProps> = ({ video, onSelect, currentUser, onD
             )}
           </div>
         </div>
-      </div>
+      </button>
 
       {/* Parent Admin Menu */}
       {currentUser.role === 'parent' && (
@@ -140,8 +150,9 @@ const VideoCard: React.FC<VideoCardProps> = ({ video, onSelect, currentUser, onD
               e.stopPropagation();
               setIsMenuOpen(!isMenuOpen);
             }}
-            className="p-1 rounded-full text-white bg-black/50 hover:bg-black/80 backdrop-blur-sm transition-opacity opacity-0 group-hover:opacity-100 focus:opacity-100 shadow-sm"
+            className="p-2 rounded-full text-white bg-black/50 hover:bg-black/80 backdrop-blur-sm shadow-sm"
             title="More options"
+            aria-expanded={isMenuOpen}
           >
             <MoreVerticalIcon className="w-4 h-4" />
           </button>

@@ -3,17 +3,33 @@ import { summarizeVideoContent, generateVideoDescriptionFromTitle } from '../ser
 import { Video, ReactionType, User, VideoPlatform } from '../types';
 import { CloseIcon, VideoIcon } from './icons';
 import { parseVideoUrl, fetchVideoMetadata, isValidVideoUrl, getPlatformDisplayName, extractCleanUrl } from '../utils/videoUrlParser';
+import { downloadCleanMedia } from '../services/mediaApi';
 
 interface AddVideoFormProps {
-  onAddVideo: (video: Video) => void;
+  onAddVideo: (video: Video) => void | Promise<void>;
   onClose: () => void;
   initialData?: { url: string; title: string };
   currentUser: User;
   familyMembers: User[];
   sharingRules?: { [senderId: string]: string[] };
+  ownerId?: string;
+  strictPrivacy?: boolean;
+  familyId?: string;
+  contentGeneration?: number;
 }
 
-const AddVideoForm: React.FC<AddVideoFormProps> = ({ onAddVideo, onClose, initialData, currentUser, familyMembers, sharingRules }) => {
+const AddVideoForm: React.FC<AddVideoFormProps> = ({
+  onAddVideo,
+  onClose,
+  initialData,
+  currentUser,
+  familyMembers,
+  sharingRules,
+  ownerId,
+  strictPrivacy = false,
+  familyId,
+  contentGeneration = 0,
+}) => {
   const [rawUrlInput, setRawUrlInput] = useState(initialData?.url || '');
   const [url, setUrl] = useState(extractCleanUrl(initialData?.url || ''));
   const [description, setDescription] = useState('');
@@ -29,28 +45,43 @@ const AddVideoForm: React.FC<AddVideoFormProps> = ({ onAddVideo, onClose, initia
 
   const [isAutoFilling, setIsAutoFilling] = useState(false);
   const debounceTimeoutRef = useRef<number | null>(null);
+  const metadataVersion = useRef(0);
+  const submissionPending = useRef(false);
+  const recipientsInitialized = useRef(false);
 
   const titleRef = useRef(title);
   const descriptionRef = useRef(description);
   useEffect(() => { titleRef.current = title; }, [title]);
   useEffect(() => { descriptionRef.current = description; }, [description]);
 
-  const allowedRecipientIds = sharingRules?.[currentUser.id];
+  const allowedRecipientIds = currentUser.id === ownerId ? undefined : sharingRules?.[currentUser.id];
   const childMembers = familyMembers.filter(m => {
-    const isChild = m.role === 'child' && m.status === 'active';
+    const isChild = m.role === 'child' && m.status === 'active' && !m.suspended;
     if (!isChild) return false;
     if (allowedRecipientIds) {
       return allowedRecipientIds.includes(m.id);
     }
     return true;
   });
+  const latestPermittedRecipients = useRef(childMembers);
+  latestPermittedRecipients.current = childMembers;
 
-  // Auto-select all children by default for frictionless sharing
+  const permittedRecipientKey = JSON.stringify(childMembers.map(child => child.id));
+  // Initialize once, then only remove unavailable recipients. Deliberately
+  // deselecting the last child must not reselect the entire family.
   useEffect(() => {
-    if (childMembers.length > 0 && selectedRecipients.length === 0) {
+    if (!recipientsInitialized.current && childMembers.length > 0) {
+      recipientsInitialized.current = true;
       setSelectedRecipients(childMembers.map(c => c.id));
+    } else {
+      setSelectedRecipients(current => {
+        const next = current.filter(id => childMembers.some(child => child.id === id));
+        return next.length === current.length ? current : next;
+      });
     }
-  }, [childMembers]);
+  }, [permittedRecipientKey]);
+
+  useEffect(() => { if (strictPrivacy) setDownloadLocally(true); }, [strictPrivacy]);
 
   const [resolvedVideoId, setResolvedVideoId] = useState('');
 
@@ -65,6 +96,15 @@ const AddVideoForm: React.FC<AddVideoFormProps> = ({ onAddVideo, onClose, initia
   const handleUrlChange = (value: string) => {
     setRawUrlInput(value);
     const clean = extractCleanUrl(value);
+    if (clean !== url) {
+      metadataVersion.current += 1;
+      setTitle('');
+      setDescription('');
+      titleRef.current = '';
+      descriptionRef.current = '';
+      setResolvedDuration(null);
+      setIsAutoFilling(false);
+    }
     setUrl(clean);
   };
 
@@ -73,6 +113,7 @@ const AddVideoForm: React.FC<AddVideoFormProps> = ({ onAddVideo, onClose, initia
     const parsed = parseVideoUrl(url);
     if (parsed.platform !== 'unknown') {
       setDetectedPlatform(parsed.platform);
+      if (parsed.platform !== 'youtube') setDownloadLocally(true);
       setResolvedVideoId(parsed.videoId);
       if (parsed.thumbnailUrl) {
         setThumbnailUrl(parsed.thumbnailUrl);
@@ -85,6 +126,7 @@ const AddVideoForm: React.FC<AddVideoFormProps> = ({ onAddVideo, onClose, initia
   }, [url]);
 
   useEffect(() => {
+    const version = ++metadataVersion.current;
     if (debounceTimeoutRef.current) {
       clearTimeout(debounceTimeoutRef.current);
     }
@@ -98,7 +140,8 @@ const AddVideoForm: React.FC<AddVideoFormProps> = ({ onAddVideo, onClose, initia
         setError('');
         try {
           // Unified metadata fetcher (queries yt-dlp backend if live, or oEmbed fallback)
-          const metadata = await fetchVideoMetadata(url);
+          const metadata = await fetchVideoMetadata(url, familyId, contentGeneration);
+          if (version !== metadataVersion.current) return;
 
           if (metadata.realVideoId) {
             setResolvedVideoId(metadata.realVideoId);
@@ -123,6 +166,7 @@ const AddVideoForm: React.FC<AddVideoFormProps> = ({ onAddVideo, onClose, initia
             const videoTitle = metadata.title || titleRef.current;
             if (descriptionRef.current.trim() === '' && videoTitle) {
               const generatedDescription = await generateVideoDescriptionFromTitle(videoTitle);
+              if (version !== metadataVersion.current) return;
               if (descriptionRef.current.trim() === '') {
                 setDescription(generatedDescription);
               }
@@ -132,20 +176,22 @@ const AddVideoForm: React.FC<AddVideoFormProps> = ({ onAddVideo, onClose, initia
         } catch (err) {
           console.error("Auto-fill error:", err);
         } finally {
-          setIsAutoFilling(false);
+          if (version === metadataVersion.current) setIsAutoFilling(false);
         }
       }
     }, 600);
 
     return () => {
+      if (version === metadataVersion.current) metadataVersion.current += 1;
       if (debounceTimeoutRef.current) {
         clearTimeout(debounceTimeoutRef.current);
       }
     };
-  }, [url]);
+  }, [url, familyId, contentGeneration]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submissionPending.current) return;
     setError('');
 
     const cleanUrl = extractCleanUrl(url);
@@ -155,52 +201,59 @@ const AddVideoForm: React.FC<AddVideoFormProps> = ({ onAddVideo, onClose, initia
       setError('Please enter a valid video URL from YouTube, Instagram, TikTok, Twitter/X, or Facebook.');
       return;
     }
+    if (parsed.platform !== 'youtube' && !downloadLocally) {
+      setError('Instagram, TikTok, X, and Facebook videos require Clean Isolated Playback so screen-time controls can be enforced.');
+      return;
+    }
     if (!description.trim() || !title.trim()) {
       setError('Please provide a title and a description for summarization.');
       return;
     }
-    if (childMembers.length > 0 && selectedRecipients.length === 0) {
+    const recipients = childMembers.filter(member => selectedRecipients.includes(member.id));
+    if (recipients.length === 0) {
       setError('Please select at least one recipient.');
       return;
     }
+    const revalidateRecipients = () => {
+      const current = recipients.map(recipient => latestPermittedRecipients.current.find(member => member.id === recipient.id));
+      if (current.some(recipient => !recipient)) {
+        throw new Error('A selected child is no longer available for sharing. Review the recipients and try again.');
+      }
+      return current as User[];
+    };
 
+    submissionPending.current = true;
+    metadataVersion.current += 1;
+    setIsAutoFilling(false);
     setIsLoading(true);
     setLoadingMessage('Generating AI summary...');
     try {
       const summary = await summarizeVideoContent(description);
+      revalidateRecipients();
       let localVideoUrl: string | undefined = undefined;
+      let mediaReference: string | undefined = undefined;
+      let mediaUrlExpiresAt: string | undefined = undefined;
       let playbackMode: 'embed' | 'local' = 'embed';
 
-      if (downloadLocally) {
-        setLoadingMessage('Downloading and cleaning video with SponsorBlock...');
+      if (downloadLocally || strictPrivacy) {
+        setLoadingMessage('Creating a clean video and saving it securely...');
         try {
-          const response = await fetch('http://localhost:9123/api/haevn/download', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              url: cleanUrl,
-              upload_to_firebase: true,
-              family_id: `family_${currentUser.id}`
-            }),
-          });
-          
-          if (response.ok) {
-            const result = await response.json();
-            if (result.success && result.localVideoUrl) {
-              localVideoUrl = result.localVideoUrl;
-              playbackMode = 'local';
-            }
+          const result = await downloadCleanMedia(cleanUrl, familyId, contentGeneration);
+          const playbackUrl = result.videoUrl || result.localVideoUrl;
+          if (result.success && playbackUrl) {
+            localVideoUrl = playbackUrl;
+            mediaReference = result.mediaReference;
+            mediaUrlExpiresAt = result.videoUrlExpiresAt;
+            playbackMode = 'local';
           } else {
-            console.warn("Backend returned non-200 for download, continuing with safe embed fallback.");
+            throw new Error('The clean media service did not return a playable stream.');
           }
         } catch (downloadErr) {
-          console.warn("Local downloader backend not reachable. Using isolated embed player fallback.");
+          console.warn('Clean media processing was unavailable.', downloadErr);
+          throw new Error('Clean isolated playback is unavailable right now. Try again later.');
         }
       }
 
-      const recipients = familyMembers.filter(member => selectedRecipients.includes(member.id));
       const finalVideoId = resolvedVideoId || parsed.videoId;
       
       let embedUrl = parsed.embedUrl;
@@ -214,15 +267,20 @@ const AddVideoForm: React.FC<AddVideoFormProps> = ({ onAddVideo, onClose, initia
         title,
         summary,
         sender: currentUser,
-        recipients,
+        // Processing may take minutes. Apply the latest suspension and sharing
+        // policy before sending, even if it changed after the original click.
+        recipients: revalidateRecipients(),
         status: 'unseen',
         watchDuration: 0,
-        totalDuration: resolvedDuration || Math.floor(Math.random() * 180) + 90,
+        totalDuration: resolvedDuration || 0,
         platform: parsed.platform,
         embedUrl: embedUrl || undefined,
         thumbnailUrl: thumbnailUrl || parsed.thumbnailUrl || undefined,
         localVideoUrl,
+        mediaReference,
+        mediaUrlExpiresAt,
         playbackMode,
+        contentGeneration,
         reactions: {
           [ReactionType.LOVE]: 0,
           [ReactionType.DISLIKE]: 0,
@@ -237,12 +295,13 @@ const AddVideoForm: React.FC<AddVideoFormProps> = ({ onAddVideo, onClose, initia
           }
         ],
       };
-      onAddVideo(newVideo);
+      await onAddVideo(newVideo);
       onClose();
     } catch (err) {
       console.error("Failed to add video:", err);
-      setError('Failed to add video. Please try again.');
+      setError(err instanceof Error ? err.message : 'Failed to add video. Please try again.');
     } finally {
+      submissionPending.current = false;
       setIsLoading(false);
     }
   };
@@ -250,7 +309,7 @@ const AddVideoForm: React.FC<AddVideoFormProps> = ({ onAddVideo, onClose, initia
   return (
     <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-40 flex justify-center items-center p-4 animate-fade-in">
       <div className="bg-white/90 dark:bg-gray-900/90 backdrop-blur-lg ring-1 ring-black/10 dark:ring-white/10 p-6 rounded-3xl shadow-2xl w-full max-w-lg relative max-h-[90vh] overflow-y-auto custom-scrollbar">
-        <button onClick={onClose} className="absolute top-4 right-4 text-gray-500 hover:text-gray-900 dark:hover:text-white transition-colors rounded-full p-1.5 bg-white/50 dark:bg-black/50" aria-label="Close form" title="Close form">
+        <button onClick={onClose} disabled={isLoading} className="absolute top-4 right-4 text-gray-500 hover:text-gray-900 dark:hover:text-white transition-colors rounded-full p-1.5 bg-white/50 dark:bg-black/50 disabled:opacity-50" aria-label="Close form" title="Close form">
           <CloseIcon className="w-5 h-5" />
         </button>
         <h2 className="text-2xl font-bold text-gray-900 dark:text-white mb-6">Share a New Video</h2>
@@ -328,6 +387,9 @@ const AddVideoForm: React.FC<AddVideoFormProps> = ({ onAddVideo, onClose, initia
                       type="button"
                       key={child.id}
                       onClick={() => handleRecipientToggle(child.id)}
+                      disabled={isLoading}
+                      aria-pressed={isSelected}
+                      aria-label={`Send to ${child.name}`}
                       className={`flex items-center space-x-2 px-3 py-2 rounded-xl transition-all border-2 ${
                         isSelected
                           ? 'bg-brand-50 dark:bg-brand-900/40 border-brand-500 shadow-sm'
@@ -352,14 +414,16 @@ const AddVideoForm: React.FC<AddVideoFormProps> = ({ onAddVideo, onClose, initia
               checked={downloadLocally}
               onChange={(e) => setDownloadLocally(e.target.checked)}
               className="w-4 h-4 text-brand-600 rounded focus:ring-brand-500 cursor-pointer"
-              disabled={isLoading}
+              disabled={isLoading || strictPrivacy || Boolean(detectedPlatform && detectedPlatform !== 'youtube')}
             />
             <label htmlFor="downloadLocally" className="text-xs font-medium text-gray-700 dark:text-gray-300 cursor-pointer">
-              <span className="font-bold text-gray-900 dark:text-white">Clean Isolated Playback</span> (Download ad-free stream & remove sponsor segments)
+              <span className="font-bold text-gray-900 dark:text-white">Clean Isolated Playback</span> (Create a private MP4 and remove recognized sponsor segments{detectedPlatform && detectedPlatform !== 'youtube' ? '; required for this provider' : ''})
             </label>
           </div>
 
-          {error && <p className="text-red-500 text-xs font-medium">{error}</p>}
+          {childMembers.length === 0 && <p role="status" className="text-sm text-amber-600">Create an active child profile or ask the family owner for sharing access before adding a video.</p>}
+          {strictPrivacy && <p className="text-xs text-gray-500">Strict Privacy requires clean playback so children cannot open provider comments or links.</p>}
+          {error && <p role="alert" className="text-red-500 text-xs font-medium">{error}</p>}
 
           <button
             type="submit"

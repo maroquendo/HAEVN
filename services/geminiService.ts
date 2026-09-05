@@ -1,129 +1,124 @@
-import { GoogleGenAI, Type } from "@google/genai";
-import { RecommendedVideo, ChatMessage } from '../types';
-
-const API_KEY = import.meta.env.VITE_GEMINI_API_KEY;
-
-if (!API_KEY) {
-  // In a real app, you'd handle this more gracefully.
-  // For this example, we'll rely on the environment variable being set.
-  console.warn("API_KEY environment variable not set. Gemini API calls will fail.");
-}
-
-const ai = new GoogleGenAI({ apiKey: API_KEY! });
+import { ChatMessage, RecommendedVideo } from '../types';
+import { apiFetch } from './apiClient';
 
 export const AI_UNSURE_RESPONSE = "That's a great question! I'm not sure about that one. Maybe you can ask a grown-up or make a wish for a new video about it!";
 
+interface SummaryResponse {
+  summary: string;
+}
+
+interface DescriptionResponse {
+  description: string;
+}
+
+interface RecommendationResponse {
+  recommendations: RecommendedVideo[];
+}
+
+interface ChatResponse {
+  answer: string;
+}
+
+const isNonEmptyString = (value: unknown): value is string =>
+  typeof value === 'string' && value.trim().length > 0;
+
+const normalizeRecommendations = (value: unknown): RecommendedVideo[] => {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((item): item is RecommendedVideo => {
+      if (!item || typeof item !== 'object') return false;
+      const candidate = item as Partial<RecommendedVideo>;
+      return isNonEmptyString(candidate.videoId) && isNonEmptyString(candidate.title);
+    })
+    .slice(0, 3)
+    .map(item => ({ videoId: item.videoId.trim(), title: item.title.trim() }));
+};
+
+/**
+ * AI prompts and provider credentials live on the backend. These client
+ * helpers send only the minimum task input under the caller's Firebase ID
+ * token, preventing a Gemini key from being bundled into the application.
+ */
 export const summarizeVideoContent = async (content: string): Promise<string> => {
-  if (!API_KEY) {
-    return "AI summarization is unavailable. API key not configured.";
-  }
+  if (!content.trim()) return 'No video content was available to summarize.';
 
   try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: `Summarize the following video transcript or description for a child in 2-3 friendly sentences. Focus on what makes it fun or interesting. Content: "${content}"`,
-    });
-    return response.text;
+    const response = await apiFetch<SummaryResponse>('/api/ai/summarize', {
+      method: 'POST',
+      body: JSON.stringify({ content: content.trim() }),
+    }, { auth: true });
+    return isNonEmptyString(response.summary)
+      ? response.summary.trim()
+      : 'Could not generate a summary for this video.';
   } catch (error) {
-    console.error("Error summarizing content with Gemini:", error);
-    return "Could not generate a summary for this video.";
+    console.error('Error summarizing video content:', error);
+    return 'Could not generate a summary for this video.';
   }
 };
 
 export const generateVideoDescriptionFromTitle = async (title: string): Promise<string> => {
-  if (!API_KEY) {
-    return "AI description generation is unavailable. API key not configured.";
-  }
+  const normalizedTitle = title.trim();
+  if (!normalizedTitle) return 'Please provide a video title or write a description manually.';
 
   try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: `Generate a short, kid-friendly, hypothetical description for a YouTube video titled "${title}". This description should be suitable to be shown to a parent to approve, and it will be used as source material for a later AI summarization step for a child. The description should be 2-4 sentences and sound engaging. Do not add any introductory phrases like "Here is a description:". Just provide the description itself.`,
-    });
-    return response.text;
+    const response = await apiFetch<DescriptionResponse>('/api/ai/description', {
+      method: 'POST',
+      body: JSON.stringify({ title: normalizedTitle }),
+    }, { auth: true });
+    return isNonEmptyString(response.description)
+      ? response.description.trim()
+      : `Could not generate a description for the video titled "${normalizedTitle}". Please write one manually.`;
   } catch (error) {
-    console.error("Error generating description from title with Gemini:", error);
-    return `Could not generate a description for the video titled "${title}". Please write one manually.`;
+    console.error('Error generating video description:', error);
+    return `Could not generate a description for the video titled "${normalizedTitle}". Please write one manually.`;
   }
-};
-
-
-const recommendationSchema = {
-  type: Type.ARRAY,
-  items: {
-    type: Type.OBJECT,
-    properties: {
-      videoId: {
-        type: Type.STRING,
-        description: 'The unique YouTube video ID.'
-      },
-      title: {
-        type: Type.STRING,
-        description: 'The title of the YouTube video.'
-      },
-    },
-    required: ['videoId', 'title'],
-  },
 };
 
 export const getRecommendedVideosForWish = async (wishText: string): Promise<RecommendedVideo[]> => {
-  if (!API_KEY) {
-    throw new Error("API key not configured.");
-  }
+  const normalizedWish = wishText.trim();
+  if (!normalizedWish) return [];
+
   try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: `A child wants to watch videos about "${wishText}". Suggest 3 real, popular, and kid-friendly YouTube video titles and their YouTube video IDs. The videos should be generally appropriate for a family audience, but the parent will make the final decision.`,
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: recommendationSchema,
-      },
-    });
-
-    const jsonStr = response.text.trim();
-    // Sometimes the response might be wrapped in markdown
-    const cleanedJsonStr = jsonStr.replace(/^```json\n/, '').replace(/\n```$/, '');
-    const recommendations = JSON.parse(cleanedJsonStr);
-    return recommendations as RecommendedVideo[];
-
+    const response = await apiFetch<RecommendationResponse>('/api/ai/recommendations', {
+      method: 'POST',
+      body: JSON.stringify({ wishText: normalizedWish, limit: 3 }),
+    }, { auth: true });
+    return normalizeRecommendations(response.recommendations);
   } catch (error) {
-    console.error("Error getting video recommendations from Gemini:", error);
+    console.error('Error getting video recommendations:', error);
     return [];
   }
 };
 
-export const getVideoChatResponse = async (videoTitle: string, videoSummary: string, chatHistory: ChatMessage[], userQuestion: string): Promise<string> => {
-  if (!API_KEY) {
-    return "The AI assistant is sleeping right now. Please try again later.";
-  }
+export const getVideoChatResponse = async (
+  videoTitle: string,
+  videoSummary: string,
+  chatHistory: ChatMessage[],
+  userQuestion: string
+): Promise<string> => {
+  const normalizedQuestion = userQuestion.trim();
+  if (!normalizedQuestion) return AI_UNSURE_RESPONSE;
 
-  const historyContext = (chatHistory || [])
-    .filter(msg => !msg.isLoading)
-    .map(msg => `${msg.author === 'user' ? 'Child' : 'Sparky'}: ${msg.text}`)
-    .join('\n');
-
-  const fullPrompt = `Video Title: "${videoTitle}"
-Video Summary: "${videoSummary}"
-
-Conversation History:
-${historyContext}
-Child: ${userQuestion}
-Sparky:`;
+  const safeHistory = (chatHistory || [])
+    .filter(message => !message.isLoading && isNonEmptyString(message.text))
+    .slice(-12)
+    .map(message => ({ author: message.author, text: message.text.trim() }));
 
   try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: fullPrompt,
-      config: {
-        systemInstruction: `You are a friendly, curious robot friend named Sparky. Your purpose is to answer questions from children about the provided video content. Your answers must be simple, safe, and strictly related to the video's topic of "${videoTitle}". Do not answer questions about unrelated topics, violence, or any mature themes. If a question is off-topic, inappropriate, or you don't know the answer, you MUST reply with ONLY the following exact phrase: ${AI_UNSURE_RESPONSE}`,
-        temperature: 0.7,
-        topK: 40,
-        topP: 0.95,
-      }
-    });
-    return response.text;
+    const response = await apiFetch<ChatResponse>('/api/ai/chat', {
+      method: 'POST',
+      body: JSON.stringify({
+        videoTitle: videoTitle.trim(),
+        videoSummary: videoSummary.trim(),
+        chatHistory: safeHistory,
+        userQuestion: normalizedQuestion,
+      }),
+    }, { auth: true });
+    return isNonEmptyString(response.answer)
+      ? response.answer.trim()
+      : AI_UNSURE_RESPONSE;
   } catch (error) {
-    console.error("Error getting chat response from Gemini:", error);
+    console.error('Error getting video chat response:', error);
     return "Oops! I'm having a little trouble thinking right now. Let's try again in a moment.";
   }
 };

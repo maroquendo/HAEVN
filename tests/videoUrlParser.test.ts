@@ -20,6 +20,26 @@ describe('Video URL Parser', () => {
     });
 
     describe('parseVideoUrl', () => {
+        it.each([
+            ['https://youtube.com/live/gBq2H2a5_5k?feature=share', 'youtube', 'gBq2H2a5_5k'],
+            ['https://v.tiktok.com/ZMY123456/', 'tiktok', 'ZMY123456'],
+            ['https://facebook.com/reel/1234567890/', 'facebook', '1234567890'],
+            ['https://facebook.com/share/r/AbC123/?mibextid=test', 'facebook', 'AbC123'],
+            ['https://facebook.com/share/v/Def456/', 'facebook', 'Def456'],
+            ['https://facebook.com/watch/?ref=share&v=1234567890', 'facebook', '1234567890'],
+            ['https://youtube.com./watch?v=gBq2H2a5_5k', 'youtube', 'gBq2H2a5_5k'],
+        ])('parses supported mobile share URL %s', (url, platform, videoId) => {
+            expect(parseVideoUrl(url)).toMatchObject({ platform, videoId });
+        });
+
+        it.each([
+            'https://youtube.com/watch?v=gBq2H2a5_5kTOOLONG',
+            'https://youtube.com/redirect?url=https://youtube.com/watch?v=gBq2H2a5_5k',
+            'https://facebook.com/?url=https://facebook.com/watch?v=1234',
+            'https://tiktok.com/@name/video/123abc',
+        ])('does not extract a misleading video ID from %s', url => {
+            expect(parseVideoUrl(url).platform).toBe('unknown');
+        });
         it('should parse YouTube watch URLs', () => {
             const result = parseVideoUrl('https://www.youtube.com/watch?v=gBq2H2a5_5k');
             expect(result.platform).toBe('youtube');
@@ -81,6 +101,13 @@ describe('Video URL Parser', () => {
 
         it('should return false for invalid URLs', () => {
             expect(isValidVideoUrl('https://google.com')).toBe(false);
+        });
+
+        it('rejects insecure, credentialed, and lookalike provider URLs', () => {
+            expect(isValidVideoUrl('http://www.youtube.com/watch?v=gBq2H2a5_5k')).toBe(false);
+            expect(isValidVideoUrl('https://youtube.com@evil.example/watch?v=gBq2H2a5_5k')).toBe(false);
+            expect(isValidVideoUrl('https://youtube.com.evil.example/watch?v=gBq2H2a5_5k')).toBe(false);
+            expect(isValidVideoUrl('https://user:password@youtube.com/watch?v=gBq2H2a5_5k')).toBe(false);
         });
     });
 

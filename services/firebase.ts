@@ -1,16 +1,31 @@
 import { initializeApp } from 'firebase/app';
+import { Capacitor } from '@capacitor/core';
+import {
+    AppCheck,
+    CustomProvider,
+    ReCaptchaEnterpriseProvider,
+    getToken as getFirebaseAppCheckToken,
+    initializeAppCheck
+} from 'firebase/app-check';
 import {
     getAuth,
+    initializeAuth,
+    indexedDBLocalPersistence,
     GoogleAuthProvider,
     signInWithPopup,
+    signInWithCredential,
     signOut as firebaseSignOut,
     signInWithEmailAndPassword,
     createUserWithEmailAndPassword,
     sendPasswordResetEmail,
+    sendEmailVerification,
+    signInWithCustomToken,
     updateProfile,
     User as FirebaseUser
 } from 'firebase/auth';
 import { User } from '../types';
+import { buildPublicAppUrl } from './appUrl';
+import { clearPendingRegistration, rememberPendingRegistration } from './registrationState';
 
 const firebaseConfig = {
     apiKey: "AIzaSyBq6d2XV4gjy-3KuhPgSdsSsVabmGMxwIU",
@@ -25,17 +40,80 @@ const firebaseConfig = {
 import { initializeFirestore, persistentLocalCache } from 'firebase/firestore';
 
 // Initialize Firebase
-const app = initializeApp(firebaseConfig);
-export const auth = getAuth(app);
-export const db = initializeFirestore(app, {
+export const firebaseApp = initializeApp(firebaseConfig);
+export const auth = Capacitor.isNativePlatform()
+    ? initializeAuth(firebaseApp, { persistence: indexedDBLocalPersistence })
+    : getAuth(firebaseApp);
+export const db = initializeFirestore(firebaseApp, {
     localCache: persistentLocalCache()
 });
 const googleProvider = new GoogleAuthProvider();
+
+const initializeAppProtection = async (): Promise<AppCheck | null> => {
+    try {
+        if (Capacitor.isNativePlatform()) {
+            const { FirebaseAppCheck } = await import('@capacitor-firebase/app-check');
+            await FirebaseAppCheck.initialize({ isTokenAutoRefreshEnabled: true });
+
+            // Firestore and Auth use the Firebase JavaScript SDK inside the
+            // WebView. Bridge native Play Integrity/App Attest tokens into that
+            // SDK so Firebase products and HAEVN's own APIs share one attestation.
+            return initializeAppCheck(firebaseApp, {
+                provider: new CustomProvider({
+                    getToken: async () => {
+                        const result = await FirebaseAppCheck.getToken({ forceRefresh: false });
+                        return {
+                            token: result.token,
+                            expireTimeMillis: result.expireTimeMillis || Date.now() + 50 * 60 * 1000,
+                        };
+                    },
+                }),
+                isTokenAutoRefreshEnabled: true,
+            });
+        }
+
+        const enterpriseSiteKey = (import.meta.env.VITE_RECAPTCHA_ENTERPRISE_SITE_KEY || '').trim();
+        if (!enterpriseSiteKey) return null;
+
+        return initializeAppCheck(firebaseApp, {
+            provider: new ReCaptchaEnterpriseProvider(enterpriseSiteKey),
+            isTokenAutoRefreshEnabled: true,
+        });
+    } catch (error) {
+        // App Check enforcement is enabled separately on the server/Firebase
+        // console. Keeping initialization non-fatal lets local development run
+        // without production attestation credentials while still failing closed
+        // once enforcement is switched on.
+        console.warn('Firebase App Check could not be initialized.', error);
+        return null;
+    }
+};
+
+export const appCheckReady = initializeAppProtection();
+
+export const getAppCheckToken = async (): Promise<string | null> => {
+    const appCheck = await appCheckReady;
+    if (!appCheck) return null;
+    try {
+        return (await getFirebaseAppCheckToken(appCheck, false)).token;
+    } catch (error) {
+        console.warn('Firebase App Check token could not be obtained.', error);
+        return null;
+    }
+};
 
 // ==================== GOOGLE AUTH ====================
 
 export const signInWithGoogle = async () => {
     try {
+        if (Capacitor.isNativePlatform()) {
+            const { FirebaseAuthentication } = await import('@capacitor-firebase/authentication');
+            const nativeResult = await FirebaseAuthentication.signInWithGoogle();
+            const idToken = nativeResult.credential?.idToken;
+            if (!idToken) throw new Error('Google did not return a usable identity token.');
+            const credential = GoogleAuthProvider.credential(idToken);
+            return (await signInWithCredential(auth, credential)).user;
+        }
         const result = await signInWithPopup(auth, googleProvider);
         return result.user;
     } catch (error) {
@@ -50,17 +128,20 @@ export const signInWithGoogle = async () => {
  * Register a new parent account with email and password
  */
 export const registerWithEmail = async (email: string, password: string, displayName: string) => {
+    rememberPendingRegistration(email, displayName);
+    let accountCreated = false;
     try {
         const result = await createUserWithEmailAndPassword(auth, email, password);
+        accountCreated = true;
 
         // Update the user's display name
         await updateProfile(result.user, {
             displayName: displayName,
-            photoURL: `https://ui-avatars.com/api/?name=${encodeURIComponent(displayName)}&background=6366f1&color=fff`
         });
 
         return result.user;
     } catch (error: any) {
+        if (!accountCreated) clearPendingRegistration(email);
         console.error("Error registering with email", error);
         // Provide user-friendly error messages
         if (error.code === 'auth/email-already-in-use') {
@@ -113,11 +194,31 @@ export const sendPasswordReset = async (email: string) => {
 
 export const signOut = async () => {
     try {
+        if (Capacitor.isNativePlatform()) {
+            const { FirebaseAuthentication } = await import('@capacitor-firebase/authentication');
+            await FirebaseAuthentication.signOut().catch(error => {
+                console.warn('Native Firebase sign-out did not complete cleanly.', error);
+            });
+        }
         await firebaseSignOut(auth);
     } catch (error) {
         console.error("Error signing out", error);
         throw error;
     }
+};
+
+/** Exchange the short-lived server-issued child token for a normal Firebase session. */
+export const signInChildWithCustomToken = async (customToken: string) => {
+    const result = await signInWithCustomToken(auth, customToken);
+    return result.user;
+};
+
+/** Invitations require a verified adult email before membership is changed. */
+export const sendVerificationEmail = async (inviteToken?: string): Promise<void> => {
+    if (!auth.currentUser) throw new Error('You must be signed in.');
+    await sendEmailVerification(auth.currentUser, {
+        url: buildPublicAppUrl('/', inviteToken ? { invite_token: inviteToken.trim() } : undefined),
+    });
 };
 
 // ==================== HELPER FUNCTIONS ====================
@@ -139,7 +240,7 @@ export const mapFirebaseUserToAppUser = (firebaseUser: FirebaseUser, role: 'pare
     return {
         id: firebaseUser.uid,
         name: firebaseUser.displayName || 'User',
-        avatarUrl: firebaseUser.photoURL || 'https://ui-avatars.com/api/?name=User',
+        avatarUrl: firebaseUser.photoURL || '/apple-touch-icon.png',
         role: role,
         status: 'active',
         email: firebaseUser.email || '',

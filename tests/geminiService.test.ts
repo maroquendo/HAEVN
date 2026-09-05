@@ -1,87 +1,88 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-// Define mock response text
-let mockGenerateContentResultText = '';
+const { apiFetchMock } = vi.hoisted(() => ({ apiFetchMock: vi.fn() }));
 
-// Mock import.meta.env
-vi.stubEnv('VITE_GEMINI_API_KEY', 'mock-api-key');
-
-// Mock @google/genai module
-vi.mock('@google/genai', () => {
-    class MockGoogleGenAI {
-        models = {
-            generateContent: vi.fn(async (params: any) => {
-                return {
-                    text: mockGenerateContentResultText
-                };
-            })
-        };
-        constructor(config: { apiKey: string }) {}
-    }
-    return {
-        GoogleGenAI: MockGoogleGenAI,
-        Type: {
-            ARRAY: 'ARRAY',
-            OBJECT: 'OBJECT',
-            STRING: 'STRING',
-        }
-    };
-});
+vi.mock('../services/apiClient', () => ({
+  apiFetch: apiFetchMock,
+}));
 
 import {
-    summarizeVideoContent,
-    generateVideoDescriptionFromTitle,
-    getRecommendedVideosForWish,
-    getVideoChatResponse
+  AI_UNSURE_RESPONSE,
+  generateVideoDescriptionFromTitle,
+  getRecommendedVideosForWish,
+  getVideoChatResponse,
+  summarizeVideoContent,
 } from '../services/geminiService';
 
-describe('Gemini AI Service', () => {
-    beforeEach(() => {
-        mockGenerateContentResultText = '';
-        vi.clearAllMocks();
+describe('backend AI service', () => {
+  beforeEach(() => {
+    apiFetchMock.mockReset();
+  });
+
+  it('summarizes through the authenticated backend instead of a browser API key', async () => {
+    apiFetchMock.mockResolvedValue({
+      summary: 'This is a fun video about puppies learning to play!',
     });
 
-    describe('summarizeVideoContent', () => {
-        it('should return child-friendly summary of the video transcript', async () => {
-            mockGenerateContentResultText = 'This is a fun video about puppies and how they learn to play!';
-            const summary = await summarizeVideoContent('Puppies playing together in the backyard learning to fetch.');
-            expect(summary).toBe('This is a fun video about puppies and how they learn to play!');
-        });
+    const summary = await summarizeVideoContent(' Puppies playing together. ');
+
+    expect(summary).toContain('puppies');
+    expect(apiFetchMock).toHaveBeenCalledWith('/api/ai/summarize', {
+      method: 'POST',
+      body: JSON.stringify({ content: 'Puppies playing together.' }),
+    }, { auth: true });
+  });
+
+  it('requests a description through the backend', async () => {
+    apiFetchMock.mockResolvedValue({ description: 'A friendly tour of safe science experiments.' });
+
+    await expect(generateVideoDescriptionFromTitle('Science Experiments'))
+      .resolves.toBe('A friendly tour of safe science experiments.');
+
+    expect(apiFetchMock).toHaveBeenCalledWith('/api/ai/description', expect.any(Object), { auth: true });
+  });
+
+  it('accepts only valid recommendations and limits the result to three', async () => {
+    apiFetchMock.mockResolvedValue({
+      recommendations: [
+        { videoId: 'one', title: 'One' },
+        { videoId: '', title: 'Invalid' },
+        { videoId: 'two', title: 'Two' },
+        { videoId: 'three', title: 'Three' },
+        { videoId: 'four', title: 'Four' },
+      ],
     });
 
-    describe('generateVideoDescriptionFromTitle', () => {
-        it('should return hypothetical child-friendly description from title', async () => {
-            mockGenerateContentResultText = 'A cool chemistry video demonstrating explosive reaction tests!';
-            const desc = await generateVideoDescriptionFromTitle('Science Experiments');
-            expect(desc).toBe('A cool chemistry video demonstrating explosive reaction tests!');
-        });
-    });
+    const recommendations = await getRecommendedVideosForWish('videos about cats');
 
-    describe('getRecommendedVideosForWish', () => {
-        it('should parse JSON recommendations and return RecommendedVideo array', async () => {
-            const mockRecommendations = [
-                { videoId: 'abc12345', title: 'Funny Cat Video 1' },
-                { videoId: 'xyz98765', title: 'Funny Cat Video 2' }
-            ];
-            mockGenerateContentResultText = JSON.stringify(mockRecommendations);
+    expect(recommendations.map(item => item.videoId)).toEqual(['one', 'two', 'three']);
+    expect(apiFetchMock).toHaveBeenCalledWith('/api/ai/recommendations', {
+      method: 'POST',
+      body: JSON.stringify({ wishText: 'videos about cats', limit: 3 }),
+    }, { auth: true });
+  });
 
-            const recommendations = await getRecommendedVideosForWish('videos about cats');
-            expect(recommendations).toHaveLength(2);
-            expect(recommendations[0].videoId).toBe('abc12345');
-            expect(recommendations[0].title).toBe('Funny Cat Video 1');
-        });
-    });
+  it('trims chat history and sends no loading placeholders', async () => {
+    apiFetchMock.mockResolvedValue({ answer: 'Dogs sniff because their noses gather lots of clues!' });
+    const history = [
+      { id: '1', author: 'user' as const, text: ' First question ' },
+      { id: '2', author: 'ai' as const, text: 'thinking', isLoading: true },
+    ];
 
-    describe('getVideoChatResponse', () => {
-        it('should return the chatbot response text', async () => {
-            mockGenerateContentResultText = 'Hi! That is because dogs have a great sense of smell!';
-            const response = await getVideoChatResponse(
-                'How Dogs Smell',
-                'A kid-friendly video about dogs smelling sense.',
-                [],
-                'Why do dogs sniff everything?'
-            );
-            expect(response).toContain('sense of smell');
-        });
+    const answer = await getVideoChatResponse('How Dogs Smell', 'A video about smell.', history, ' Why? ');
+
+    expect(answer).toContain('noses');
+    const request = apiFetchMock.mock.calls[0][1];
+    expect(JSON.parse(request.body)).toMatchObject({
+      chatHistory: [{ author: 'user', text: 'First question' }],
+      userQuestion: 'Why?',
     });
+  });
+
+  it('uses safe fallbacks when backend output is missing or unavailable', async () => {
+    apiFetchMock.mockRejectedValue(new Error('offline'));
+
+    await expect(getRecommendedVideosForWish('cats')).resolves.toEqual([]);
+    await expect(getVideoChatResponse('Title', 'Summary', [], '   ')).resolves.toBe(AI_UNSURE_RESPONSE);
+  });
 });

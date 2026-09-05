@@ -1,0 +1,6 @@
+lib/
+node_modules/
+.env
+.env.*
+!.env.gen-lang-client-0636949609
+firebase-debug.log

@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.env*
+media/
+test_*.py
+revoke_legacy_media_tokens.py
+storage-cors.json
+README.md
+DEPLOYMENT.md

@@ -1,0 +1,16 @@
+[
+  {
+    "origin": [
+      "https://gotohaevn.com",
+      "https://www.gotohaevn.com",
+      "http://localhost:3000",
+      "http://localhost:5173",
+      "https://localhost",
+      "http://localhost",
+      "capacitor://localhost"
+    ],
+    "method": ["GET", "HEAD"],
+    "responseHeader": ["Content-Type", "Content-Length", "Accept-Ranges", "Content-Range"],
+    "maxAgeSeconds": 3600
+  }
+]

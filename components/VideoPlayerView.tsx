@@ -1,14 +1,27 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { Video, Comment, ReactionType, User, ChatMessage, VideoPlatform, ParentalControls } from '../types';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import {
+  Video,
+  Comment,
+  ReactionType,
+  User,
+  ChatMessage,
+  ParentalControls,
+  ChildPlaybackState,
+  PlaybackProgressUpdate,
+  getVideoPlaybackState,
+  getVideoSourceId,
+  withVideoPlaybackState,
+} from '../types';
 import { LoveIcon, DislikeIcon, SendIcon, CloseIcon, RobotIcon, InfoIcon, TrashIcon } from './icons';
 import { getVideoChatResponse, AI_UNSURE_RESPONSE } from '../services/geminiService';
-import { getCachedVideoUrl, cacheVideo } from '../services/mediaCacheService';
+import { getCachedVideoUrl, cacheVideo, removeCachedVideo } from '../services/mediaCacheService';
+import { getMediaReferenceFromUrl, refreshCleanMediaUrl } from '../services/mediaApi';
 import clsx from 'clsx';
 import { motion } from 'framer-motion';
 
 declare global {
   interface Window {
-    onYouTubeIframeAPIReady: () => void;
+    onYouTubeIframeAPIReady?: () => void;
     YT: any;
     SpeechRecognition: any;
     webkitSpeechRecognition: any;
@@ -18,38 +31,138 @@ declare global {
 interface VideoPlayerViewProps {
   video: Video;
   onClose: () => void;
-  onUpdateVideo: (updatedVideo: Video) => void;
-  onTimeUpdate: (seconds: number) => void;
+  onUpdateVideo: (updatedVideo: Video) => void | Promise<void>;
+  /** Legacy session counter. New integrations should persist onPlaybackProgress. */
+  onTimeUpdate?: (seconds: number) => void;
+  onPlaybackProgress?: (update: PlaybackProgressUpdate) => void | Promise<void>;
+  onVideoSeen?: (update: PlaybackProgressUpdate) => void | Promise<void>;
   onAiHelpRequest: (video: Video) => void;
   currentUser: User;
   onDeleteVideo: (videoId: string) => void;
   parentalControls: ParentalControls;
+  /** Parent preview never consumes a child's time or changes playback history. */
+  isPreviewMode?: boolean;
+  /** Isolates offline media by the family/member authorization context. */
+  cacheScope?: string;
+  /** Family reset generation used when exchanging private media URLs. */
+  contentGeneration?: number;
 }
 
-type PlayerMode = 'local' | 'youtube' | 'instagram' | 'tiktok' | 'twitter' | 'facebook' | 'loading_fallback' | 'fallback_video' | 'fallback_iframe' | 'error';
+type PlayerMode = 'local' | 'youtube' | 'instagram' | 'tiktok' | 'twitter' | 'facebook' | 'error';
+
+const PROGRESS_FLUSH_SECONDS = 15;
+const SEEN_THRESHOLD = 0.9;
+const MEDIA_URL_REFRESH_BUFFER_MS = 5 * 60 * 1000;
+const YOUTUBE_API_SCRIPT_ID = 'haevn-youtube-iframe-api';
+
+let youtubeApiPromise: Promise<void> | null = null;
+
+const loadYouTubeIframeApi = (): Promise<void> => {
+  if (window.YT?.Player) return Promise.resolve();
+  if (youtubeApiPromise) return youtubeApiPromise;
+
+  youtubeApiPromise = new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let timeoutId = 0;
+    const previousReadyHandler = window.onYouTubeIframeAPIReady;
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeoutId);
+      if (error) reject(error);
+      else resolve();
+    };
+
+    window.onYouTubeIframeAPIReady = () => {
+      try {
+        previousReadyHandler?.();
+      } finally {
+        finish();
+      }
+    };
+
+    let script = document.getElementById(YOUTUBE_API_SCRIPT_ID) as HTMLScriptElement | null;
+    if (!script) {
+      script = document.createElement('script');
+      script.id = YOUTUBE_API_SCRIPT_ID;
+      script.src = 'https://www.youtube.com/iframe_api';
+      script.async = true;
+      document.head.appendChild(script);
+    }
+
+    script.addEventListener('error', () => {
+      script?.remove();
+      finish(new Error('The YouTube player could not be loaded.'));
+    }, { once: true });
+
+    timeoutId = window.setTimeout(() => {
+      script?.remove();
+      finish(new Error('The YouTube player timed out while loading.'));
+    }, 15_000);
+  }).catch(error => {
+    youtubeApiPromise = null;
+    throw error;
+  });
+
+  return youtubeApiPromise;
+};
+
+export const isMediaUrlFresh = (url?: string, expiresAt?: string, now = Date.now()): boolean => {
+  if (!url) return false;
+  // Callers that can derive a durable media reference separately require an
+  // expiry before trusting the URL. This generic helper preserves local-only
+  // development URLs that intentionally have no refresh contract.
+  if (!expiresAt) return true;
+  const expiry = Date.parse(expiresAt);
+  return Number.isFinite(expiry) && expiry - now > MEDIA_URL_REFRESH_BUFFER_MS;
+};
+
+export const canReuseMediaUrl = (
+  url?: string,
+  expiresAt?: string,
+  mediaReference?: string,
+  now = Date.now()
+): boolean => isMediaUrlFresh(url, expiresAt, now) && (!mediaReference || Boolean(expiresAt));
 
 const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
   video,
   onClose,
   onUpdateVideo,
   onTimeUpdate,
+  onPlaybackProgress,
+  onVideoSeen,
   onAiHelpRequest,
   currentUser,
   onDeleteVideo,
-  parentalControls
+  parentalControls,
+  isPreviewMode = false,
+  cacheScope = currentUser.id,
+  contentGeneration = video.contentGeneration || 0,
 }) => {
   const [newComment, setNewComment] = useState('');
   const [localVideo, setLocalVideo] = useState<Video>(video);
+  const [playback, setPlayback] = useState<ChildPlaybackState>(() => getVideoPlaybackState(video, currentUser));
   const [cachedStreamUrl, setCachedStreamUrl] = useState<string | null>(null);
+  const mediaReference = video.mediaReference || getMediaReferenceFromUrl(video.localVideoUrl);
+  const [resolvedStreamUrl, setResolvedStreamUrl] = useState<string | null>(() =>
+    canReuseMediaUrl(video.localVideoUrl, video.mediaUrlExpiresAt, mediaReference)
+      ? video.localVideoUrl || null
+      : null
+  );
+  const [isResolvingMedia, setIsResolvingMedia] = useState(Boolean(mediaReference && !resolvedStreamUrl));
+  const lastMediaRefreshAttemptAtRef = useRef(0);
+  const sourceVideoId = getVideoSourceId(video);
 
   // Voice Interaction States for Sparky (100% Free Web Speech API)
   const [isVoiceEnabled, setIsVoiceEnabled] = useState(true);
   const [isListening, setIsListening] = useState(false);
   const [speechSupported, setSpeechSupported] = useState(false);
   const recognitionRef = useRef<any>(null);
+  const aiRequestPendingRef = useRef(false);
+  const submitQuestionRef = useRef<(question: string) => Promise<void>>(async () => {});
 
   const getInitialPlayerMode = (): PlayerMode => {
-    if ((video.playbackMode === 'local' && video.localVideoUrl) || cachedStreamUrl) {
+    if (video.localVideoUrl || mediaReference || cachedStreamUrl) {
       return 'local';
     }
     const platform = video.platform || 'youtube';
@@ -61,51 +174,292 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
   };
 
   const [playerMode, setPlayerMode] = useState<PlayerMode>(getInitialPlayerMode());
-  const [fallbackStreamUrl, setFallbackStreamUrl] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [interactionError, setInteractionError] = useState<string | null>(null);
+  const failedProgressRef = useRef<PlaybackProgressUpdate | null>(null);
+  const progressSyncingRef = useRef(false);
+  const progressSyncCountRef = useRef(0);
+  const mountedRef = useRef(true);
+  const modeBeforeProgressErrorRef = useRef<PlayerMode>(getInitialPlayerMode());
 
   const commentsEndRef = useRef<null | HTMLDivElement>(null);
   const chatEndRef = useRef<null | HTMLDivElement>(null);
   const playerRef = useRef<any>(null);
   const nativeVideoRef = useRef<HTMLVideoElement | null>(null);
+  const setNativeVideoElement = useCallback((element: HTMLVideoElement | null) => {
+    if (!element) {
+      // Stop native playback when the player is removed by a parental lock,
+      // sign-out, or route change, including Safari native fullscreen.
+      try { nativeVideoRef.current?.pause(); } catch { /* already stopped */ }
+    }
+    nativeVideoRef.current = element;
+  }, []);
+  const nativePlayerContainerRef = useRef<HTMLDivElement | null>(null);
+  const cachedObjectUrlRef = useRef<string | null>(null);
   const watchIntervalRef = useRef<number | null>(null);
+  const resumeWatchOnVisibleRef = useRef(false);
+  const localVideoRef = useRef<Video>(video);
+  const pendingCommentIdsRef = useRef(new Set<string>());
+  const playbackRef = useRef<ChildPlaybackState>(getVideoPlaybackState(video, currentUser));
+  const pendingWatchedSecondsRef = useRef(0);
+  const callbacksRef = useRef({ onUpdateVideo, onTimeUpdate, onPlaybackProgress, onVideoSeen });
+  callbacksRef.current = { onUpdateVideo, onTimeUpdate, onPlaybackProgress, onVideoSeen };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  const persistVideoUpdate = async (updatedVideo: Video): Promise<boolean> => {
+    try {
+      await callbacksRef.current.onUpdateVideo(updatedVideo);
+      if (mountedRef.current) setInteractionError(null);
+      return true;
+    } catch (error) {
+      console.warn('Video interaction could not be saved.', error);
+      if (mountedRef.current) setInteractionError('That change could not be saved. Check the connection and try again.');
+      return false;
+    }
+  };
+
+  useEffect(() => {
+    // Adopt notes arriving from another parent while retaining only our own
+    // unacknowledged additions. Chat and playback remain locally managed.
+    const authoritative = video.comments || [];
+    const existingIds = new Set(authoritative.map(comment => comment.id));
+    const pending = localVideoRef.current.comments.filter(comment =>
+      pendingCommentIdsRef.current.has(comment.id) && !existingIds.has(comment.id)
+    );
+    const updated = { ...localVideoRef.current, comments: [...authoritative, ...pending] };
+    localVideoRef.current = updated;
+    setLocalVideo(updated);
+  }, [video.comments]);
 
   const [activeTab, setActiveTab] = useState<'chat' | 'comments'>('chat');
   const [chatInput, setChatInput] = useState('');
   const [isAiThinking, setIsAiThinking] = useState(false);
-  const [isPlaying, setIsPlaying] = useState(true);
+  // Safari may decline audible autoplay. Keep a visible play button until the
+  // media element or provider confirms that playback actually started.
+  const [isPlaying, setIsPlaying] = useState(false);
   const [isVideoEnded, setIsVideoEnded] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [totalDuration, setTotalDuration] = useState(video.totalDuration || 0);
+  const [currentTime, setCurrentTime] = useState(playback.positionSeconds);
+  const [totalDuration, setTotalDuration] = useState(playback.totalDuration || video.totalDuration || 0);
 
   const isChild = currentUser.role === 'child';
+  const isTrackingPlayback = isChild && !isPreviewMode;
+  const isTrackingPlaybackRef = useRef(isTrackingPlayback);
+  isTrackingPlaybackRef.current = isTrackingPlayback;
+  const hasCleanMedia = Boolean(mediaReference || video.localVideoUrl || resolvedStreamUrl || cachedStreamUrl);
+  const externalPlaybackBlocked = Boolean(parentalControls.strictPrivacy);
+  const socialPlaybackNeedsCleanMedia = Boolean(
+    ['instagram', 'tiktok', 'twitter', 'facebook'].includes(playerMode)
+  );
 
-  const startWatchTimer = () => {
-    if (watchIntervalRef.current) clearInterval(watchIntervalRef.current);
-    watchIntervalRef.current = window.setInterval(() => {
-      onTimeUpdate(1);
-      setLocalVideo(prev => {
-        const newDuration = prev.watchDuration + 1;
-        const updated = { ...prev, watchDuration: newDuration };
-        onUpdateVideo(updated);
-        return updated;
-      });
-    }, 1000);
+  const applyPlayback = (nextPlayback: ChildPlaybackState) => {
+    playbackRef.current = nextPlayback;
+    setPlayback(nextPlayback);
+    const nextVideo = withVideoPlaybackState(localVideoRef.current, currentUser, nextPlayback);
+    localVideoRef.current = nextVideo;
+    setLocalVideo(nextVideo);
   };
 
-  const stopWatchTimer = () => {
-    if (watchIntervalRef.current) {
+  const makeProgressUpdate = (): PlaybackProgressUpdate => ({
+    eventId: globalThis.crypto?.randomUUID?.(),
+    videoId: localVideoRef.current.id,
+    childId: isChild ? currentUser.id : undefined,
+    watchedSecondsDelta: pendingWatchedSecondsRef.current,
+    positionSeconds: playbackRef.current.positionSeconds,
+    totalDuration: playbackRef.current.totalDuration || localVideoRef.current.totalDuration || 0,
+    status: playbackRef.current.status,
+    occurredAt: new Date().toISOString(),
+  });
+
+  const pauseForProgressSyncFailure = (update: PlaybackProgressUpdate, error: unknown) => {
+    console.warn('Playback progress could not be synchronized.', error);
+    if (watchIntervalRef.current !== null) {
+      window.clearInterval(watchIntervalRef.current);
+      watchIntervalRef.current = null;
+    }
+    // Seconds accumulated after this request began must enter the durable API
+    // queue before playback is paused, including during pagehide/unmount.
+    if (pendingWatchedSecondsRef.current > 0 && !failedProgressRef.current) {
+      flushProgress(true);
+    }
+    if (!failedProgressRef.current) failedProgressRef.current = update;
+    try { nativeVideoRef.current?.pause(); } catch { /* already stopped */ }
+    try { playerRef.current?.pauseVideo?.(); } catch { /* already stopped */ }
+    if (!mountedRef.current) return;
+    setIsPlaying(false);
+    modeBeforeProgressErrorRef.current = playerMode === 'error' ? getInitialPlayerMode() : playerMode;
+    setErrorMessage('Playback paused because screen time could not be synchronized. Reconnect and try again.');
+    setPlayerMode('error');
+  };
+
+  const flushProgress = (force = false): PlaybackProgressUpdate | null => {
+    if (
+      !isTrackingPlaybackRef.current
+      || failedProgressRef.current
+      || (!force && pendingWatchedSecondsRef.current === 0)
+    ) return null;
+    const update = makeProgressUpdate();
+    pendingWatchedSecondsRef.current = 0;
+
+    if (callbacksRef.current.onPlaybackProgress) {
+      try {
+        const result = callbacksRef.current.onPlaybackProgress(update);
+        if (result) {
+          progressSyncCountRef.current += 1;
+          progressSyncingRef.current = true;
+          void Promise.resolve(result)
+            .catch(error => pauseForProgressSyncFailure(update, error))
+            .finally(() => {
+              progressSyncCountRef.current = Math.max(0, progressSyncCountRef.current - 1);
+              progressSyncingRef.current = progressSyncCountRef.current > 0;
+            });
+        }
+      } catch (error) {
+        pauseForProgressSyncFailure(update, error);
+      }
+    } else {
+      // Backward-compatible fallback: persist the full video at most every 15s
+      // and on pause/end/close, never once per second.
+      persistVideoUpdate(localVideoRef.current);
+    }
+    return update;
+  };
+
+  const retryFailedProgress = () => {
+    const update = failedProgressRef.current;
+    const callback = callbacksRef.current.onPlaybackProgress;
+    if (!update || !callback || progressSyncingRef.current) return;
+    progressSyncCountRef.current += 1;
+    progressSyncingRef.current = true;
+    void Promise.resolve(callback(update))
+      .then(() => {
+        failedProgressRef.current = null;
+        setErrorMessage(null);
+        setPlayerMode(modeBeforeProgressErrorRef.current);
+      })
+      .catch(error => {
+        console.warn('Playback progress retry failed.', error);
+        setErrorMessage('Playback is still paused. Check the connection and try again.');
+      })
+      .finally(() => {
+        progressSyncCountRef.current = Math.max(0, progressSyncCountRef.current - 1);
+        progressSyncingRef.current = progressSyncCountRef.current > 0;
+      });
+  };
+
+  const markSeenIfNeeded = (force = false) => {
+    if (!isTrackingPlaybackRef.current || playbackRef.current.status === 'seen') return;
+    const total = playbackRef.current.totalDuration || localVideoRef.current.totalDuration || 0;
+    const progressRatio = total > 0 ? playbackRef.current.positionSeconds / total : 0;
+    if (!force && progressRatio < SEEN_THRESHOLD) return;
+
+    applyPlayback({
+      ...playbackRef.current,
+      status: 'seen',
+      lastWatchedAt: new Date().toISOString(),
+    });
+    const update = flushProgress(true);
+    if (update && callbacksRef.current.onVideoSeen) {
+      void callbacksRef.current.onVideoSeen(update);
+    }
+  };
+
+  const tickWatchTime = () => {
+    if (!isTrackingPlaybackRef.current) return;
+    const current = playbackRef.current;
+    let positionSeconds = current.positionSeconds + 1;
+    let duration = current.totalDuration || localVideoRef.current.totalDuration || 0;
+
+    if (nativeVideoRef.current) {
+      positionSeconds = nativeVideoRef.current.currentTime || positionSeconds;
+      duration = Number.isFinite(nativeVideoRef.current.duration) ? nativeVideoRef.current.duration : duration;
+    } else if (playerRef.current?.getCurrentTime) {
+      try {
+        positionSeconds = playerRef.current.getCurrentTime() || positionSeconds;
+        duration = playerRef.current.getDuration?.() || duration;
+      } catch {
+        // Some embedded players do not expose timing; elapsed watch time is the fallback.
+      }
+    }
+
+    const nextPlayback: ChildPlaybackState = {
+      ...current,
+      status: current.status === 'unseen' ? 'in_progress' : current.status,
+      watchDuration: current.watchDuration + 1,
+      positionSeconds: Math.max(0, positionSeconds),
+      totalDuration: duration,
+      lastWatchedAt: new Date().toISOString(),
+    };
+    applyPlayback(nextPlayback);
+    setCurrentTime(nextPlayback.positionSeconds);
+    if (duration > 0) setTotalDuration(duration);
+    pendingWatchedSecondsRef.current += 1;
+    callbacksRef.current.onTimeUpdate?.(1);
+    markSeenIfNeeded();
+    if (pendingWatchedSecondsRef.current >= PROGRESS_FLUSH_SECONDS) flushProgress();
+  };
+
+  const startWatchTimer = () => {
+    if (!isTrackingPlaybackRef.current || document.visibilityState === 'hidden' || watchIntervalRef.current !== null) return;
+    watchIntervalRef.current = window.setInterval(tickWatchTime, 1000);
+  };
+
+  const stopWatchTimer = (flush = true) => {
+    if (watchIntervalRef.current !== null) {
       clearInterval(watchIntervalRef.current);
       watchIntervalRef.current = null;
+    }
+    if (flush) flushProgress();
+  };
+
+  const playNativeVideo = async (restart = false) => {
+    const element = nativeVideoRef.current;
+    if (!element) return;
+    try {
+      if (restart) element.currentTime = 0;
+      await element.play();
+      if (!mountedRef.current || nativeVideoRef.current !== element) return;
+      setIsVideoEnded(false);
+      setInteractionError(null);
+    } catch (error) {
+      if (!mountedRef.current || nativeVideoRef.current !== element) return;
+      setIsPlaying(false);
+      if (!(error instanceof DOMException && error.name === 'AbortError')) {
+        setInteractionError('Playback could not start. Tap Play to try again.');
+      }
+    }
+  };
+
+  const toggleFullscreen = async () => {
+    const element = nativeVideoRef.current as (HTMLVideoElement & {
+      webkitEnterFullscreen?: () => void;
+    }) | null;
+    const container = nativePlayerContainerRef.current;
+    if (!element || !container) return;
+    try {
+      if (document.fullscreenElement && document.exitFullscreen) {
+        await document.exitFullscreen();
+      } else if (container.requestFullscreen) {
+        // Preserve our play/pause controls in standard fullscreen browsers.
+        await container.requestFullscreen();
+      } else if (element.webkitEnterFullscreen) {
+        // iPad/iPhone Safari can expose only the native video fullscreen API.
+        element.webkitEnterFullscreen();
+      } else {
+        setInteractionError('Fullscreen is not available in this browser. You can still watch the video here.');
+      }
+    } catch {
+      setInteractionError('Fullscreen could not open. Try again after the video starts playing.');
     }
   };
 
   const togglePlayPause = () => {
     if (playerMode === 'local' && nativeVideoRef.current) {
       if (nativeVideoRef.current.paused) {
-        nativeVideoRef.current.play();
-        setIsPlaying(true);
-        setIsVideoEnded(false);
+        void playNativeVideo();
       } else {
         nativeVideoRef.current.pause();
         setIsPlaying(false);
@@ -121,11 +475,10 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
           setIsPlaying(false);
         } else {
           playerRef.current.playVideo();
-          setIsPlaying(true);
           setIsVideoEnded(false);
         }
-      } catch (e) {
-        setIsPlaying(prev => !prev);
+      } catch {
+        setIsPlaying(false);
       }
     }
   };
@@ -141,14 +494,30 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
     }
   };
 
+  useEffect(() => {
+    if (!isTrackingPlayback) {
+      stopWatchTimer(false);
+      pendingWatchedSecondsRef.current = 0;
+    }
+  }, [isTrackingPlayback]);
+
   // YouTube Player Initialization
   useEffect(() => {
-    if (playerMode !== 'youtube') return;
+    if (playerMode !== 'youtube' || externalPlaybackBlocked) return;
 
     let isMounted = true;
-
     const onPlayerReady = (event: any) => {
-      if (isMounted) event.target.playVideo();
+      if (!isMounted) return;
+      const iframe = event.target.getIframe?.();
+      // Pointer shielding alone does not stop keyboard focus entering a
+      // provider's links, comments, or recommendations.
+      iframe?.setAttribute('tabindex', '-1');
+      iframe?.setAttribute('aria-hidden', 'true');
+      const resumeAt = playbackRef.current.positionSeconds;
+      if (resumeAt > 0) {
+        try { event.target.seekTo(resumeAt, true); } catch { /* start from zero */ }
+      }
+      event.target.playVideo();
     };
 
     const onPlayerStateChange = (event: any) => {
@@ -160,6 +529,7 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
       } else if (event.data === window.YT.PlayerState.ENDED) {
         setIsPlaying(false);
         setIsVideoEnded(true);
+        markSeenIfNeeded(true);
         stopWatchTimer();
         try {
           event.target.seekTo(0);
@@ -173,6 +543,11 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
 
     const onPlayerError = (event: any) => {
       console.warn("YouTube Player encountered an issue:", event.data);
+      if (!isMounted) return;
+      stopWatchTimer();
+      setIsPlaying(false);
+      setErrorMessage('This video cannot play in the browser. Ask a parent to prepare a clean family stream.');
+      setPlayerMode('error');
     };
 
     const loadPlayer = () => {
@@ -180,38 +555,39 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
       if (!document.getElementById('youtube-player-container')) return;
 
       playerRef.current = new window.YT.Player('youtube-player-container', {
-        videoId: video.id,
+        videoId: sourceVideoId,
         host: 'https://www.youtube-nocookie.com',
         events: {
           'onReady': onPlayerReady,
           'onStateChange': onPlayerStateChange,
-          'onError': onPlayerError
+          'onError': onPlayerError,
+          'onAutoplayBlocked': () => { if (isMounted) setIsPlaying(false); },
         },
         playerVars: {
           'autoplay': 1,
-          'controls': 1,
+          'controls': 0,
+          'playsinline': 1,
           'rel': 0,
           'modestbranding': 1,
           'disablekb': isChild ? 1 : 0,
-          'fs': 1,
+          'fs': 0,
           'iv_load_policy': 3,
           'showinfo': 0,
           'cc_load_policy': 0,
           'origin': window.location.origin,
-          'loop': 1,
-          'playlist': video.id,
         }
       });
     };
 
-    if (window.YT && window.YT.Player) {
-      loadPlayer();
-    } else {
-      const timer = setTimeout(() => {
-        loadPlayer();
-      }, 500);
-      return () => clearTimeout(timer);
-    }
+    void loadYouTubeIframeApi()
+      .then(() => {
+        if (isMounted) loadPlayer();
+      })
+      .catch(error => {
+        if (!isMounted) return;
+        setErrorMessage(error instanceof Error ? error.message : 'The YouTube player could not be loaded.');
+        setPlayerMode('error');
+      });
 
     return () => {
       isMounted = false;
@@ -221,16 +597,82 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
         playerRef.current = null;
       }
     };
-  }, [video.id, playerMode, isChild]);
+  }, [sourceVideoId, playerMode, isChild, externalPlaybackBlocked]);
+
+  // Flush elapsed time when the app backgrounds or the modal unmounts. This
+  // covers browser, installed PWA and Capacitor lifecycle behavior.
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        // Background audio must not outlive screen-time accounting on tablets.
+        try { nativeVideoRef.current?.pause(); } catch { /* already stopped */ }
+        try { playerRef.current?.pauseVideo?.(); } catch { /* already stopped */ }
+        resumeWatchOnVisibleRef.current = false;
+        stopWatchTimer();
+        return;
+      }
+
+      const nativeIsPlaying = nativeVideoRef.current && !nativeVideoRef.current.paused;
+      let youtubeIsPlaying = false;
+      try {
+        youtubeIsPlaying = playerRef.current?.getPlayerState?.() === window.YT?.PlayerState?.PLAYING;
+      } catch {
+        youtubeIsPlaying = false;
+      }
+      const shouldResumeOpaqueEmbed = resumeWatchOnVisibleRef.current
+        && !nativeVideoRef.current
+        && !playerRef.current;
+      resumeWatchOnVisibleRef.current = false;
+      if (shouldResumeOpaqueEmbed || nativeIsPlaying || youtubeIsPlaying) {
+        startWatchTimer();
+      }
+    };
+    const handlePageHide = () => {
+      try { nativeVideoRef.current?.pause(); } catch { /* already stopped */ }
+      try { playerRef.current?.pauseVideo?.(); } catch { /* already stopped */ }
+      stopWatchTimer();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageHide);
+      stopWatchTimer();
+      try { recognitionRef.current?.abort?.(); } catch { /* already stopped */ }
+      if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+    };
+  }, []);
 
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [localVideo.chatHistory]);
+    chatEndRef.current?.scrollIntoView?.({ behavior: 'smooth' });
+  }, [playback.chatHistory, localVideo.chatHistory]);
+
+  const commitVideoUpdate = (updatedVideo: Video) => {
+    localVideoRef.current = updatedVideo;
+    setLocalVideo(updatedVideo);
+    return persistVideoUpdate(updatedVideo);
+  };
+
+  const setActiveChatHistory = (chatHistory: ChatMessage[]): Video => {
+    if (isChild) {
+      applyPlayback({ ...playbackRef.current, chatHistory });
+      return localVideoRef.current;
+    }
+    const updatedVideo = { ...localVideoRef.current, chatHistory };
+    localVideoRef.current = updatedVideo;
+    setLocalVideo(updatedVideo);
+    return updatedVideo;
+  };
+
+  const getActiveChatHistory = (): ChatMessage[] => isChild
+    ? (playbackRef.current.chatHistory || [])
+    : (localVideoRef.current.chatHistory || []);
 
   const handleReaction = (reaction: ReactionType) => {
     const updatedReactions = { ...localVideo.reactions };
-    let updatedUserReaction: ReactionType | null = localVideo.userReaction || null;
-    const currentReaction = localVideo.userReaction;
+    let updatedUserReaction: ReactionType | null = (isChild ? playbackRef.current.userReaction : localVideo.userReaction) || null;
+    const currentReaction = isChild ? playbackRef.current.userReaction : localVideo.userReaction;
 
     if (currentReaction === reaction) {
       updatedReactions[reaction] = Math.max(0, updatedReactions[reaction] - 1);
@@ -243,37 +685,117 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
       updatedUserReaction = reaction;
     }
 
-    const updatedVideo = { ...localVideo, reactions: updatedReactions, userReaction: updatedUserReaction };
-    setLocalVideo(updatedVideo);
-    onUpdateVideo(updatedVideo);
+    let updatedVideo = { ...localVideoRef.current, reactions: updatedReactions };
+    localVideoRef.current = updatedVideo;
+    if (isChild) {
+      applyPlayback({ ...playbackRef.current, userReaction: updatedUserReaction });
+      updatedVideo = localVideoRef.current;
+    } else {
+      updatedVideo = { ...updatedVideo, userReaction: updatedUserReaction };
+    }
+    commitVideoUpdate(updatedVideo);
   };
 
-  // Check for offline cached video stream or cache it in the background
+  // Prefer an offline blob. Otherwise refresh the short-lived cloud URL before
+  // it expires, then cache the stream for offline tablet playback.
   useEffect(() => {
     let isMounted = true;
+    lastMediaRefreshAttemptAtRef.current = 0;
     const initMediaCache = async () => {
       try {
-        const cachedUrl = await getCachedVideoUrl(video.id);
-        if (cachedUrl && isMounted) {
+        const cachedUrl = await getCachedVideoUrl(cacheScope, video.id);
+        if (cachedUrl && !isMounted) {
+          URL.revokeObjectURL(cachedUrl);
+          return;
+        }
+        if (cachedUrl) {
+          cachedObjectUrlRef.current = cachedUrl;
           setCachedStreamUrl(cachedUrl);
           setPlayerMode('local');
-        } else if (video.localVideoUrl) {
-          // Cache in background for offline tablet playback
-          cacheVideo(video.id, video.localVideoUrl, video.title).catch(() => {});
+          setIsResolvingMedia(false);
+          return;
+        }
+
+        let streamUrl = canReuseMediaUrl(
+          video.localVideoUrl,
+          video.mediaUrlExpiresAt,
+          mediaReference
+        )
+          ? video.localVideoUrl
+          : undefined;
+        if (mediaReference && !streamUrl) {
+          setIsResolvingMedia(true);
+          lastMediaRefreshAttemptAtRef.current = Date.now();
+          const refreshed = await refreshCleanMediaUrl(mediaReference, video.id, contentGeneration);
+          streamUrl = refreshed.videoUrl;
+        }
+
+        if (streamUrl && isMounted) {
+          setResolvedStreamUrl(streamUrl);
+          setPlayerMode('local');
+          setIsResolvingMedia(false);
+          cacheVideo(cacheScope, video.id, streamUrl, video.title)
+            .then(objectUrl => URL.revokeObjectURL(objectUrl))
+            .catch(() => {});
+        } else if (mediaReference && isMounted) {
+          setPlayerMode('error');
+          setErrorMessage('The clean family stream could not be authorized on this device.');
+          setIsResolvingMedia(false);
         }
       } catch (e) {
         console.warn('Cache lookup failed:', e);
+        if (isMounted && mediaReference) {
+          setPlayerMode('error');
+          setErrorMessage('The clean family stream could not be authorized on this device.');
+          setIsResolvingMedia(false);
+        }
       }
     };
     initMediaCache();
-    return () => { isMounted = false; };
-  }, [video.id, video.localVideoUrl, video.title]);
+    return () => {
+      isMounted = false;
+      if (cachedObjectUrlRef.current) URL.revokeObjectURL(cachedObjectUrlRef.current);
+      cachedObjectUrlRef.current = null;
+    };
+  }, [video.id, video.localVideoUrl, video.mediaUrlExpiresAt, video.title, mediaReference, cacheScope, contentGeneration]);
 
-  // Setup Web Speech API for voice Q&A (100% Free on iPad Safari and Android)
+  const handleCleanMediaError = async () => {
+    stopWatchTimer();
+    setIsPlaying(false);
+    if (cachedStreamUrl) {
+      // A truncated/corrupt offline blob must not keep overriding a fresh URL.
+      setCachedStreamUrl(null);
+      if (cachedObjectUrlRef.current) URL.revokeObjectURL(cachedObjectUrlRef.current);
+      cachedObjectUrlRef.current = null;
+      await removeCachedVideo(cacheScope, video.id);
+      if (!mountedRef.current) return;
+      if (resolvedStreamUrl) return;
+    }
+    const canRetry = Date.now() - lastMediaRefreshAttemptAtRef.current > 10_000;
+    if (mediaReference && canRetry) {
+      lastMediaRefreshAttemptAtRef.current = Date.now();
+      setIsResolvingMedia(true);
+      try {
+        const refreshed = await refreshCleanMediaUrl(mediaReference, video.id, contentGeneration);
+        if (!mountedRef.current) return;
+        setResolvedStreamUrl(refreshed.videoUrl);
+        setErrorMessage(null);
+        setPlayerMode('local');
+        setIsResolvingMedia(false);
+        return;
+      } catch (error) {
+        console.warn('Clean media URL refresh failed:', error);
+      }
+    }
+    setIsResolvingMedia(false);
+    setPlayerMode('error');
+    setErrorMessage('The clean family stream is unavailable on this device. Ask a parent to try sharing it again.');
+  };
+
+  // Speech recognition is optional; typing remains available on every browser.
   useEffect(() => {
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (SpeechRecognition) {
-      setSpeechSupported(true);
       try {
         const recognition = new SpeechRecognition();
         recognition.continuous = false;
@@ -288,7 +810,7 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
           const transcript = event.results[0][0]?.transcript;
           if (transcript) {
             setChatInput(transcript);
-            handleDirectVoiceSubmit(transcript);
+            void submitQuestionRef.current(transcript);
           }
         };
 
@@ -302,6 +824,7 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
         };
 
         recognitionRef.current = recognition;
+        setSpeechSupported(true);
       } catch (err) {
         console.warn('SpeechRecognition initialization error:', err);
       }
@@ -336,125 +859,122 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
     }
   };
 
-  const handleDirectVoiceSubmit = async (spokenText: string) => {
-    if (!spokenText.trim() || isAiThinking) return;
+  const submitChatQuestion = async (rawQuestion: string) => {
+    const question = rawQuestion.trim();
+    if (!question || !mountedRef.current || aiRequestPendingRef.current) return;
+    aiRequestPendingRef.current = true;
 
-    const userMessage: ChatMessage = { id: `user_${Date.now()}`, author: 'user', text: spokenText };
+    const userMessage: ChatMessage = { id: `user_${Date.now()}`, author: 'user', text: question.slice(0, 2_000) };
     const aiThinkingMessage: ChatMessage = { id: `ai_${Date.now()}`, author: 'ai', text: '', isLoading: true };
 
-    const currentChatHistory = localVideo.chatHistory || [];
+    // The API accepts forty messages. Retain the newest conversation so a
+    // twenty-first question cannot make every later save fail validation.
+    const currentChatHistory = getActiveChatHistory().filter(message => !message.isLoading).slice(-38);
     const updatedHistory = [...currentChatHistory, userMessage, aiThinkingMessage];
 
-    const updatedVideo = { ...localVideo, chatHistory: updatedHistory };
-    setLocalVideo(updatedVideo);
-    onUpdateVideo(updatedVideo);
+    const updatedVideo = setActiveChatHistory(updatedHistory);
+    persistVideoUpdate(updatedVideo);
     setChatInput('');
     setIsAiThinking(true);
 
-    const aiResponseText = await getVideoChatResponse(video.title, video.summary, currentChatHistory, spokenText);
+    try {
+      const aiResponseText = await getVideoChatResponse(video.title, video.summary, currentChatHistory, userMessage.text);
+      if (!mountedRef.current) return;
+      if (aiResponseText.trim() === AI_UNSURE_RESPONSE && currentUser.role === 'child') {
+        onAiHelpRequest(video);
+      }
 
-    if (aiResponseText.trim() === AI_UNSURE_RESPONSE && currentUser.role === 'child') {
-      onAiHelpRequest(video);
+      const finalAiMessage: ChatMessage = { ...aiThinkingMessage, text: aiResponseText.slice(0, 2_000), isLoading: false };
+      persistVideoUpdate(setActiveChatHistory([...currentChatHistory, userMessage, finalAiMessage]));
+      speakSparkyResponse(aiResponseText);
+    } catch {
+      if (mountedRef.current) {
+        persistVideoUpdate(setActiveChatHistory([...currentChatHistory, userMessage]));
+        setInteractionError('Sparky could not answer. Please try your question again.');
+      }
+    } finally {
+      aiRequestPendingRef.current = false;
+      if (mountedRef.current) setIsAiThinking(false);
     }
-
-    const finalAiMessage: ChatMessage = { ...aiThinkingMessage, text: aiResponseText, isLoading: false };
-    const finalHistory = [...currentChatHistory, userMessage, finalAiMessage];
-    const finalVideoUpdate = { ...localVideo, chatHistory: finalHistory };
-    setLocalVideo(finalVideoUpdate);
-    onUpdateVideo(finalVideoUpdate);
-    setIsAiThinking(false);
-
-    speakSparkyResponse(aiResponseText);
   };
+  submitQuestionRef.current = submitChatQuestion;
 
-  const handleAddComment = (e: React.FormEvent) => {
+  const handleAddComment = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (newComment.trim() === '' || !currentUser) return;
+    if (newComment.trim() === '' || isChild) return;
+    const text = newComment.trim().slice(0, 500);
 
     const comment: Comment = {
-      id: Date.now().toString(),
+      id: globalThis.crypto?.randomUUID?.() || `${currentUser.id}_${Date.now()}_${Math.random().toString(36).slice(2)}`,
       author: currentUser,
-      text: newComment,
+      text,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     };
 
-    const updatedVideo = { ...localVideo, comments: [...localVideo.comments, comment] };
-    setLocalVideo(updatedVideo);
-    onUpdateVideo(updatedVideo);
+    const updatedVideo = { ...localVideoRef.current, comments: [...localVideoRef.current.comments, comment] };
+    pendingCommentIdsRef.current.add(comment.id);
     setNewComment('');
+    const saved = await commitVideoUpdate(updatedVideo);
+    pendingCommentIdsRef.current.delete(comment.id);
+    if (!saved && mountedRef.current) {
+      const rolledBack = {
+        ...localVideoRef.current,
+        comments: localVideoRef.current.comments.filter(item => item.id !== comment.id),
+      };
+      localVideoRef.current = rolledBack;
+      setLocalVideo(rolledBack);
+      setNewComment(current => current || text);
+    }
   };
 
   const handleSendChatMessage = async (e: React.FormEvent) => {
     e.preventDefault();
-    const question = chatInput.trim();
-    if (question === '' || isAiThinking) return;
-
-    const userMessage: ChatMessage = { id: `user_${Date.now()}`, author: 'user', text: question };
-    const aiThinkingMessage: ChatMessage = { id: `ai_${Date.now()}`, author: 'ai', text: '', isLoading: true };
-
-    const currentChatHistory = localVideo.chatHistory || [];
-    const updatedHistory = [...currentChatHistory, userMessage, aiThinkingMessage];
-
-    const updatedVideo = { ...localVideo, chatHistory: updatedHistory };
-    setLocalVideo(updatedVideo);
-    onUpdateVideo(updatedVideo);
-    setChatInput('');
-    setIsAiThinking(true);
-
-    const aiResponseText = await getVideoChatResponse(video.title, video.summary, currentChatHistory, question);
-
-    if (aiResponseText.trim() === AI_UNSURE_RESPONSE && currentUser.role === 'child') {
-      onAiHelpRequest(video);
-    }
-
-    const finalAiMessage: ChatMessage = { ...aiThinkingMessage, text: aiResponseText, isLoading: false };
-    const finalHistory = [...currentChatHistory, userMessage, finalAiMessage];
-    const finalVideoUpdate = { ...localVideo, chatHistory: finalHistory };
-    setLocalVideo(finalVideoUpdate);
-    onUpdateVideo(finalVideoUpdate);
-    setIsAiThinking(false);
-
-    speakSparkyResponse(aiResponseText);
+    await submitChatQuestion(chatInput);
   };
 
   const handleDeleteClick = () => {
     onDeleteVideo(video.id);
   };
 
-  const getSafeEmbedUrl = (): string => {
-    if (video.embedUrl) return video.embedUrl;
-    const platform = video.platform || 'youtube';
-
-    switch (platform) {
-      case 'youtube':
-        return `https://www.youtube-nocookie.com/embed/${video.id}?rel=0&modestbranding=1&showinfo=0&autoplay=1&controls=1&iv_load_policy=3`;
-      case 'instagram':
-        return `https://www.instagram.com/p/${video.id}/embed/?hidecaption=1`;
-      case 'tiktok':
-        return `https://www.tiktok.com/embed/v2/${video.id}`;
-      case 'facebook':
-        return `https://www.facebook.com/plugins/video.php?href=${encodeURIComponent(video.url)}&show_text=false`;
-      default:
-        return '';
-    }
-  };
-
   const renderPlayer = () => {
     // 1. Clean Native MP4 Stream Playback (Cached Blob or Server Range Stream)
-    const activeStreamUrl = cachedStreamUrl || video.localVideoUrl;
-    if (activeStreamUrl || playerMode === 'local') {
+    const activeStreamUrl = cachedStreamUrl || resolvedStreamUrl;
+    if (playerMode === 'local' && isResolvingMedia && !activeStreamUrl) {
       return (
-        <div className="relative w-full h-full bg-black flex items-center justify-center group overflow-hidden">
+        <div className="flex h-full w-full items-center justify-center bg-black text-sm font-semibold text-white">
+          Authorizing clean family playback…
+        </div>
+      );
+    }
+    if ((activeStreamUrl || playerMode === 'local') && playerMode !== 'error') {
+      return (
+        <div ref={nativePlayerContainerRef} className="relative w-full h-full bg-black flex items-center justify-center group overflow-hidden">
           <video
-            ref={nativeVideoRef}
+            ref={setNativeVideoElement}
             src={activeStreamUrl || undefined}
             autoPlay
             playsInline
+            preload="metadata"
+            disablePictureInPicture
+            disableRemotePlayback
+            onLoadedMetadata={(e) => {
+              const el = e.currentTarget;
+              const resumeAt = playbackRef.current.positionSeconds;
+              if (resumeAt > 0 && resumeAt < el.duration) el.currentTime = resumeAt;
+              if (Number.isFinite(el.duration)) {
+                setTotalDuration(el.duration);
+              }
+            }}
             onPlay={() => {
               setIsPlaying(true);
               setIsVideoEnded(false);
+            }}
+            onPlaying={() => {
+              setIsPlaying(true);
               startWatchTimer();
             }}
+            onWaiting={() => stopWatchTimer()}
+            onSeeking={() => stopWatchTimer()}
             onPause={() => {
               setIsPlaying(false);
               stopWatchTimer();
@@ -462,8 +982,10 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
             onEnded={() => {
               setIsPlaying(false);
               setIsVideoEnded(true);
+              markSeenIfNeeded(true);
               stopWatchTimer();
             }}
+            onError={() => { void handleCleanMediaError(); }}
             onTimeUpdate={(e) => {
               const el = e.currentTarget;
               setCurrentTime(el.currentTime);
@@ -478,7 +1000,9 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
 
           {/* Quick 10s Skip Buttons & Center Play/Pause */}
           {!isPlaying && !isVideoEnded && (
-            <div 
+            <button
+              type="button"
+              aria-label="Play video"
               className="absolute inset-0 z-10 bg-black/30 flex items-center justify-center cursor-pointer"
               onClick={togglePlayPause}
             >
@@ -487,7 +1011,7 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
                   <path d="M8 5v14l11-7z" />
                 </svg>
               </div>
-            </div>
+            </button>
           )}
 
           {/* Replay Screen */}
@@ -496,14 +1020,7 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
               <h3 className="text-2xl font-bold text-white mb-2">Hope you enjoyed the video! 🌟</h3>
               <p className="text-gray-400 text-sm mb-6 max-w-sm">Ask Sparky questions on the sidebar or watch it again.</p>
               <button
-                onClick={() => {
-                  if (nativeVideoRef.current) {
-                    nativeVideoRef.current.currentTime = 0;
-                    nativeVideoRef.current.play();
-                  }
-                  setIsVideoEnded(false);
-                  setIsPlaying(true);
-                }}
+                onClick={() => { void playNativeVideo(true); }}
                 className="flex items-center gap-2 px-6 py-3 bg-brand-500 hover:bg-brand-600 text-white font-bold rounded-2xl transition transform hover:scale-105 shadow-lg shadow-brand-500/20"
                 title="Watch again"
               >
@@ -516,7 +1033,7 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
           )}
 
           {/* Custom Controls Bar */}
-          <div className="absolute bottom-0 inset-x-0 p-3 bg-gradient-to-t from-black/80 to-transparent z-10 flex items-center justify-between text-white opacity-0 group-hover:opacity-100 transition-opacity">
+          <div className="absolute bottom-0 inset-x-0 p-3 bg-gradient-to-t from-black/80 to-transparent z-10 flex items-center justify-between text-white">
             <div className="flex items-center gap-3">
               <button onClick={togglePlayPause} className="p-1.5 hover:bg-white/20 rounded-lg transition" title={isPlaying ? "Pause" : "Play"}>
                 {isPlaying ? (
@@ -538,11 +1055,7 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
 
             <div className="flex items-center gap-2">
               <button 
-                onClick={() => {
-                  if (nativeVideoRef.current) {
-                    if (nativeVideoRef.current.requestFullscreen) nativeVideoRef.current.requestFullscreen();
-                  }
-                }}
+                onClick={() => { void toggleFullscreen(); }}
                 className="p-1.5 hover:bg-white/20 rounded-lg transition"
                 title="Fullscreen"
               >
@@ -554,6 +1067,30 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
       );
     }
 
+    if (externalPlaybackBlocked) {
+      return (
+        <div className="p-8 text-center flex flex-col items-center justify-center h-full bg-slate-950">
+          <InfoIcon className="mx-auto h-12 w-12 text-indigo-300" />
+          <h3 className="mt-3 text-xl font-semibold text-white">Clean stream not available yet</h3>
+          <p className="mt-2 text-sm text-slate-300 max-w-md">
+            Strict Privacy blocks YouTube and social-media embeds. A parent needs to prepare this video as a clean family stream before it can play here.
+          </p>
+        </div>
+      );
+    }
+
+    if (socialPlaybackNeedsCleanMedia) {
+      return (
+        <div className="p-8 text-center flex flex-col items-center justify-center h-full bg-slate-950">
+          <InfoIcon className="mx-auto h-12 w-12 text-indigo-300" />
+          <h3 className="mt-3 text-xl font-semibold text-white">Clean stream required for screen-time controls</h3>
+          <p className="mt-2 text-sm text-slate-300 max-w-md">
+            This social embed cannot report real play and pause events. A parent must prepare a clean family stream so HAEVN can enforce the schedule and daily limit accurately.
+          </p>
+        </div>
+      );
+    }
+
     // 2. Fortified Sandboxed Embed Mode
     switch (playerMode) {
       case 'youtube':
@@ -561,7 +1098,16 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
           <div className="relative w-full h-full bg-black overflow-hidden flex items-center justify-center">
             <div id="youtube-player-container" className="w-full h-full pointer-events-none"></div>
             
-            <div 
+            <div
+              role="button"
+              tabIndex={0}
+              aria-label={isPlaying ? 'Pause video' : 'Play video'}
+              onKeyDown={event => {
+                if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
+                  event.preventDefault();
+                  togglePlayPause();
+                }
+              }}
               className="absolute inset-0 z-10 bg-transparent flex items-center justify-center cursor-pointer group"
               onClick={togglePlayPause}
             >
@@ -596,72 +1142,6 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
           </div>
         );
 
-      case 'instagram':
-        return (
-          <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-purple-500 via-pink-500 to-orange-400 relative overflow-hidden">
-            <iframe
-              src={getSafeEmbedUrl()}
-              className="w-full h-full max-w-[420px] max-h-[720px] border-0 pointer-events-none"
-              allow="autoplay; encrypted-media"
-              allowFullScreen
-              title="Instagram Video"
-              sandbox="allow-scripts allow-same-origin allow-presentation"
-              onLoad={() => startWatchTimer()}
-            />
-            <div className="absolute inset-0 z-10 bg-transparent cursor-default" />
-          </div>
-        );
-
-      case 'tiktok':
-        return (
-          <div className="w-full h-full flex items-center justify-center bg-black relative overflow-hidden">
-            <iframe
-              src={getSafeEmbedUrl()}
-              className="w-full h-full max-w-[420px] border-0 pointer-events-none"
-              allow="autoplay; encrypted-media"
-              allowFullScreen
-              title="TikTok Video"
-              sandbox="allow-scripts allow-same-origin allow-presentation"
-              onLoad={() => startWatchTimer()}
-            />
-            <div className="absolute inset-0 z-10 bg-transparent cursor-default" />
-          </div>
-        );
-
-      case 'twitter':
-        return (
-          <div className="w-full h-full flex items-center justify-center bg-black relative overflow-hidden">
-            <div className="text-center text-white w-full h-full flex flex-col justify-center items-center">
-              <iframe
-                src={`https://platform.twitter.com/embed/Tweet.html?id=${video.id}`}
-                className="w-full max-w-[500px] h-[400px] border-0 mx-auto pointer-events-none"
-                allow="autoplay; encrypted-media"
-                allowFullScreen
-                title="Twitter Video"
-                sandbox="allow-scripts allow-same-origin allow-presentation"
-                onLoad={() => startWatchTimer()}
-              />
-            </div>
-            <div className="absolute inset-0 z-10 bg-transparent cursor-default" />
-          </div>
-        );
-
-      case 'facebook':
-        return (
-          <div className="w-full h-full flex items-center justify-center bg-[#1877F2] relative overflow-hidden">
-            <iframe
-              src={getSafeEmbedUrl()}
-              className="w-full h-full border-0 pointer-events-none"
-              allow="autoplay; encrypted-media; fullscreen"
-              allowFullScreen
-              title="Facebook Video"
-              sandbox="allow-scripts allow-same-origin allow-presentation"
-              onLoad={() => startWatchTimer()}
-            />
-            <div className="absolute inset-0 z-10 bg-transparent cursor-default" />
-          </div>
-        );
-
       case 'error':
       default:
         return (
@@ -670,35 +1150,59 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
             <h3 className="mt-2 text-xl font-medium text-white">Playback Problem</h3>
             <div className="mt-2 text-sm text-gray-300">
               <p>{errorMessage || "This video can't be played right now."}</p>
-              <p className="mt-2">Please try again later or request your parent to re-share.</p>
+              {failedProgressRef.current ? (
+                <button
+                  type="button"
+                  onClick={retryFailedProgress}
+                  className="mt-4 rounded-xl bg-brand-500 px-4 py-2 font-bold text-white hover:bg-brand-600"
+                >
+                  Retry secure playback
+                </button>
+              ) : (
+                <p className="mt-2">Please try again later or request your parent to re-share.</p>
+              )}
             </div>
           </div>
         );
     }
   };
 
-  const watchPercentage = Math.min(100, (localVideo.watchDuration / (localVideo.totalDuration || 180)) * 100);
+  const activeUserReaction = isChild ? playback.userReaction : localVideo.userReaction;
+  const activeChatHistory = isChild ? (playback.chatHistory || []) : (localVideo.chatHistory || []);
+  const playbackTotalDuration = playback.totalDuration || localVideo.totalDuration || 180;
+  const watchPercentage = Math.min(100, (playback.positionSeconds / playbackTotalDuration) * 100);
+
+  const handleClose = () => {
+    stopWatchTimer();
+    onClose();
+  };
 
   return (
     <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-30 flex items-center justify-center p-4 animate-fade-in">
-      <div className="glass-panel rounded-3xl shadow-2xl w-full max-w-[96vw] h-[92vh] flex flex-col overflow-hidden border border-white/10">
+      <div role="dialog" aria-modal="true" aria-label={video.title} className="glass-panel rounded-3xl shadow-2xl w-full max-w-[96vw] h-[92dvh] flex flex-col overflow-hidden border border-white/10">
         <div className="flex justify-between items-center p-5 border-b border-white/10 bg-white/5">
           <div className="flex items-center gap-3 truncate">
-            {video.localVideoUrl && (
+            {hasCleanMedia && (
               <span className="px-2.5 py-1 bg-green-500/20 text-green-400 text-xs font-bold rounded-lg border border-green-500/30 flex items-center gap-1">
                 <span>🛡️</span> Clean Ad-Free Stream
               </span>
             )}
             <h2 className="text-2xl font-bold text-gray-800 dark:text-white truncate">{video.title}</h2>
           </div>
-          <button onClick={onClose} className="p-2 rounded-full hover:bg-white/10 text-gray-500 hover:text-gray-800 dark:hover:text-white transition" title="Close video player">
+          <button onClick={handleClose} className="p-2 rounded-full hover:bg-white/10 text-gray-500 hover:text-gray-800 dark:hover:text-white transition" title="Close video player">
             <CloseIcon className="w-6 h-6" />
           </button>
         </div>
 
-        <div className="flex-grow flex flex-col lg:flex-row overflow-hidden">
+        {interactionError && (
+          <div role="alert" className="bg-red-600 px-5 py-2 text-center text-sm font-semibold text-white">
+            {interactionError}
+          </div>
+        )}
+
+        <div className="flex-grow min-h-0 flex flex-col lg:flex-row overflow-y-auto lg:overflow-hidden">
           {/* Video Section */}
-          <div className="w-full flex-1 p-6 flex flex-col overflow-y-auto custom-scrollbar bg-black/5">
+          <div className="w-full flex-none lg:flex-1 min-h-0 p-4 sm:p-6 flex flex-col lg:overflow-y-auto custom-scrollbar bg-black/5">
             <div className="aspect-video w-full rounded-2xl overflow-hidden bg-black shadow-lg flex items-center justify-center text-white ring-1 ring-white/10">
               {renderPlayer()}
             </div>
@@ -723,7 +1227,7 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
                   title="Love this video"
                   className={clsx(
                     "flex items-center space-x-2 transition px-6 py-3 rounded-full font-semibold shadow-sm",
-                    localVideo.userReaction === ReactionType.LOVE
+                    activeUserReaction === ReactionType.LOVE
                       ? 'text-white bg-pink-500 shadow-pink-500/30'
                       : 'text-gray-600 dark:text-gray-300 bg-gray-100 dark:bg-gray-800 hover:bg-pink-100 dark:hover:bg-gray-700'
                   )}
@@ -737,7 +1241,7 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
                   title="Dislike this video"
                   className={clsx(
                     "flex items-center space-x-2 transition px-6 py-3 rounded-full font-semibold shadow-sm",
-                    localVideo.userReaction === ReactionType.DISLIKE
+                    activeUserReaction === ReactionType.DISLIKE
                       ? 'text-white bg-blue-500 shadow-blue-500/30'
                       : 'text-gray-600 dark:text-gray-300 bg-gray-100 dark:bg-gray-800 hover:bg-blue-100 dark:hover:bg-gray-700'
                   )}
@@ -750,7 +1254,7 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
             <div className="mt-6 max-w-5xl mx-auto w-full">
               <div className="flex justify-between items-end mb-2">
                 <h4 className="font-bold text-gray-800 dark:text-white">Watch Progress</h4>
-                <p className="text-sm font-medium text-gray-500 dark:text-gray-400">{Math.floor(localVideo.watchDuration / 60)}m {localVideo.watchDuration % 60}s watched</p>
+                <p className="text-sm font-medium text-gray-500 dark:text-gray-400">{Math.floor(playback.watchDuration / 60)}m {playback.watchDuration % 60}s watched</p>
               </div>
               <div className="w-full bg-gray-200 dark:bg-gray-700 rounded-full h-3 overflow-hidden">
                 <motion.div
@@ -777,7 +1281,7 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
           </div>
 
           {/* Sidebar Section (Sparky AI Chat / Parent Comments) */}
-          <div className="w-full lg:w-[400px] lg:flex-none border-t lg:border-t-0 lg:border-l border-gray-200 dark:border-gray-700/50 flex flex-col h-full bg-gray-50/50 dark:bg-black/20">
+          <div className="w-full lg:w-[400px] flex-none border-t lg:border-t-0 lg:border-l border-gray-200 dark:border-gray-700/50 flex flex-col h-[28rem] lg:h-full min-h-0 bg-gray-50/50 dark:bg-black/20">
             <div className="flex border-b border-gray-200 dark:border-gray-700/50 p-2 items-center justify-between">
               <div className="flex flex-1 space-x-1">
                 <button
@@ -833,7 +1337,7 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
             <div className="flex-grow overflow-y-auto p-4 space-y-4 custom-scrollbar">
               {activeTab === 'chat' ? (
                 <>
-                  {(localVideo.chatHistory || []).map(msg => (
+                  {activeChatHistory.map(msg => (
                     <motion.div
                       initial={{ opacity: 0, y: 10 }}
                       animate={{ opacity: 1, y: 0 }}
@@ -895,6 +1399,7 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
                   <button
                     type="button"
                     onClick={toggleListening}
+                    disabled={isAiThinking}
                     title={isListening ? "Listening... (Tap to stop)" : "Speak to Sparky (Tap to speak)"}
                     className={clsx(
                       "p-3 rounded-xl transition-all flex items-center justify-center flex-shrink-0",
@@ -908,6 +1413,7 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
                 )}
                 <input
                   type="text"
+                  maxLength={activeTab === 'chat' ? 2_000 : 500}
                   value={activeTab === 'chat' ? chatInput : newComment}
                   onChange={(e) => activeTab === 'chat' ? setChatInput(e.target.value) : setNewComment(e.target.value)}
                   placeholder={

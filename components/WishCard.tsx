@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Wish } from '../types';
 import RecommendedVideoCard from './RecommendedVideoCard';
 import { SparkleIcon, YouTubeIcon, CheckIcon, CloseIcon } from './icons';
@@ -7,13 +7,36 @@ import { motion } from 'framer-motion';
 interface WishCardProps {
   wish: Wish;
   userRole: 'parent' | 'child';
-  onFulfillWish: (wishId: string) => void;
-  onRejectWish: (wishId: string) => void;
-  onFindRecommendations: (wishId: string) => void;
+  currentUserId?: string;
+  onFulfillWish: (wishId: string) => void | Promise<void>;
+  onRejectWish: (wishId: string) => void | Promise<void>;
+  onFindRecommendations: (wishId: string) => void | Promise<void>;
   onAddRecommendedVideo: (data: { url: string, title: string }) => void;
 }
 
-const WishCard: React.FC<WishCardProps> = ({ wish, userRole, onFulfillWish, onRejectWish, onFindRecommendations, onAddRecommendedVideo }) => {
+const WishCard: React.FC<WishCardProps> = ({ wish, userRole, currentUserId, onFulfillWish, onRejectWish, onFindRecommendations, onAddRecommendedVideo }) => {
+  const [pendingAction, setPendingAction] = useState<'recommend' | 'approve' | 'dismiss' | null>(null);
+  const [actionError, setActionError] = useState('');
+
+  if (userRole === 'child' && currentUserId && (wish.authorId || wish.author.id) !== currentUserId) {
+    return null;
+  }
+
+  const runAction = async (
+    action: 'recommend' | 'approve' | 'dismiss',
+    callback: (wishId: string) => void | Promise<void>
+  ) => {
+    setPendingAction(action);
+    setActionError('');
+    try {
+      await callback(wish.id);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'That wish update could not be saved.');
+    } finally {
+      setPendingAction(null);
+    }
+  };
+
   const isPending = wish.status === 'pending';
 
   return (
@@ -46,8 +69,8 @@ const WishCard: React.FC<WishCardProps> = ({ wish, userRole, onFulfillWish, onRe
           {userRole === 'parent' && isPending && (
             <div className="mt-4 pt-4 border-t border-gray-100 dark:border-gray-700/60 space-y-3">
               <button
-                onClick={() => onFindRecommendations(wish.id)}
-                disabled={wish.isLoadingRecommendations}
+                onClick={() => void runAction('recommend', onFindRecommendations)}
+                disabled={wish.isLoadingRecommendations || pendingAction !== null}
                 className="w-full flex items-center justify-center gap-2 bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 text-white font-bold py-2.5 px-4 rounded-2xl shadow-md shadow-indigo-500/20 transition-all hover:scale-[1.01] active:scale-[0.99] disabled:opacity-50 disabled:cursor-wait text-sm"
                 title="Use AI to find YouTube videos for this wish"
               >
@@ -68,7 +91,8 @@ const WishCard: React.FC<WishCardProps> = ({ wish, userRole, onFulfillWish, onRe
                   <span>YouTube</span>
                 </button>
                 <button
-                  onClick={() => onFulfillWish(wish.id)}
+                  onClick={() => void runAction('approve', onFulfillWish)}
+                  disabled={pendingAction !== null}
                   className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:hover:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 font-semibold transition border border-emerald-200/60 dark:border-emerald-800/60"
                   title="Approve this wish and move it to fulfilled"
                 >
@@ -76,7 +100,8 @@ const WishCard: React.FC<WishCardProps> = ({ wish, userRole, onFulfillWish, onRe
                   <span>Approve</span>
                 </button>
                 <button
-                  onClick={() => onRejectWish(wish.id)}
+                  onClick={() => void runAction('dismiss', onRejectWish)}
+                  disabled={pendingAction !== null}
                   className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/40 dark:hover:bg-rose-900/40 text-rose-700 dark:text-rose-300 font-semibold transition border border-rose-200/60 dark:border-rose-800/60"
                   title="Reject this wish"
                 >
@@ -84,6 +109,10 @@ const WishCard: React.FC<WishCardProps> = ({ wish, userRole, onFulfillWish, onRe
                   <span>Dismiss</span>
                 </button>
               </div>
+
+              {actionError && (
+                <p role="alert" className="text-xs font-semibold text-red-600 dark:text-red-400">{actionError}</p>
+              )}
 
               {wish.isLoadingRecommendations && (
                 <div className="flex items-center justify-center gap-2 p-3 text-xs font-semibold text-brand-600 dark:text-brand-400 animate-pulse">

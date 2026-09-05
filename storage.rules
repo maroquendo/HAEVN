@@ -1,0 +1,50 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function memberPath(familyId, memberId) {
+      return /databases/(default)/documents/families/$(familyId)/members/$(memberId);
+    }
+
+    function memberExists(familyId, memberId) {
+      return signedIn() && firestore.exists(memberPath(familyId, memberId));
+    }
+
+    function member(familyId, memberId) {
+      return firestore.get(memberPath(familyId, memberId)).data;
+    }
+
+    function familyIsActive(familyId) {
+      return firestore.exists(/databases/(default)/documents/families/$(familyId))
+        && firestore.get(/databases/(default)/documents/families/$(familyId)).data.get('deletionPending', false) != true;
+    }
+
+    function isActiveParent(familyId) {
+      return signedIn()
+        && familyIsActive(familyId)
+        && request.auth.token.get('role', '') != 'child'
+        && memberExists(familyId, request.auth.uid)
+        && member(familyId, request.auth.uid).role == 'parent'
+        && member(familyId, request.auth.uid).status == 'active'
+        && member(familyId, request.auth.uid).get('suspended', false) != true;
+    }
+
+    // Media is uploaded by the trusted media backend. Active family members
+    // cannot upload, overwrite, or delete it directly. Direct SDK reads are
+    // parent-only: the current object path does not contain the saved video id,
+    // so Storage Rules cannot prove child assignment. Children receive only
+    // short-lived URLs after the media backend verifies recipientIds.
+    match /families/{familyId}/media/{filePath=**} {
+      allow read: if isActiveParent(familyId);
+      allow write: if false;
+    }
+
+    match /{filePath=**} {
+      allow read, write: if false;
+    }
+  }
+}

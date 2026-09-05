@@ -1,0 +1,342 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function memberPath(familyId, memberId) {
+      return /databases/$(database)/documents/families/$(familyId)/members/$(memberId);
+    }
+
+    function memberExists(familyId, memberId) {
+      return signedIn() && exists(memberPath(familyId, memberId));
+    }
+
+    function member(familyId, memberId) {
+      return get(memberPath(familyId, memberId)).data;
+    }
+
+    function familyIsActive(familyId) {
+      return exists(/databases/$(database)/documents/families/$(familyId))
+        && get(/databases/$(database)/documents/families/$(familyId)).data.get('deletionPending', false) != true;
+    }
+
+    function familyContentGeneration(familyId) {
+      return get(/databases/$(database)/documents/families/$(familyId)).data.get('contentGeneration', 0);
+    }
+
+    function familyContentWritesAllowed(familyId) {
+      let resetInProgress = get(/databases/$(database)/documents/families/$(familyId)).data.get('contentResetInProgress', false);
+      return familyIsActive(familyId)
+        && resetInProgress is bool
+        && resetInProgress == false;
+    }
+
+    function requestUsesCurrentContentGeneration(familyId) {
+      let currentGeneration = familyContentGeneration(familyId);
+      let requestedGeneration = request.resource.data.get('contentGeneration', -1);
+      return currentGeneration is int
+        && currentGeneration >= 0
+        && requestedGeneration is int
+        && requestedGeneration >= 0
+        && requestedGeneration == currentGeneration;
+    }
+
+    function isActiveParent(familyId) {
+      return signedIn()
+        && familyIsActive(familyId)
+        && request.auth.token.get('role', '') != 'child'
+        && memberExists(familyId, request.auth.uid)
+        && member(familyId, request.auth.uid).role == 'parent'
+        && member(familyId, request.auth.uid).status == 'active'
+        && member(familyId, request.auth.uid).get('suspended', false) != true;
+    }
+
+    // Child custom tokens carry a family, child id, and credential version.
+    // Comparing every claim to the live member record immediately invalidates
+    // stale tokens after a PIN reset, suspension, or profile removal.
+    function hasChildClaimsFor(familyId) {
+      return signedIn()
+        && request.auth.token.get('role', '') == 'child'
+        && request.auth.token.get('familyId', '') == familyId
+        && request.auth.token.get('childId', null) is string
+        && request.auth.token.get('credentialVersion', null) is int;
+    }
+
+    function isActiveChild(familyId) {
+      return hasChildClaimsFor(familyId)
+        && familyIsActive(familyId)
+        && memberExists(familyId, request.auth.token.get('childId', ''))
+        && member(familyId, request.auth.token.get('childId', '')).role == 'child'
+        && member(familyId, request.auth.token.get('childId', '')).status == 'active'
+        && member(familyId, request.auth.token.get('childId', '')).get('suspended', false) != true
+        && member(familyId, request.auth.token.get('childId', '')).credentialVersion
+          == request.auth.token.get('credentialVersion', -1);
+    }
+
+    function isFamilyMember(familyId) {
+      return isActiveParent(familyId) || isActiveChild(familyId);
+    }
+
+    function isOwnChildRecord(familyId, childId) {
+      return isActiveChild(familyId)
+        && request.auth.token.get('childId', '') == childId;
+    }
+
+    function childCanReadAssignedVideo(familyId, videoData) {
+      return isActiveChild(familyId)
+        && request.auth.token.get('childId', '') in videoData.recipientIds;
+    }
+
+    function familyMetadataUpdateIsSafe() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+        'name',
+        'avatarUrl',
+        'treeGraph',
+        'sharingRules',
+        'timezone',
+        'updatedAt'
+      ])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['sharingRules'])
+          || resource.data.get('ownerId', '') == request.auth.uid);
+    }
+
+    // Missing entries preserve the original family-wide sharing default. An
+    // explicit empty list denies all sharing for that adult. Only the owner
+    // can change this policy, and the actual recipientIds enforce child reads.
+    function senderMayAssign(familyId, senderId, recipientIds) {
+      let family = get(/databases/$(database)/documents/families/$(familyId)).data;
+      let rules = family.get('sharingRules', {});
+      return recipientIds is list && recipientIds.size() <= 20
+        && (family.get('ownerId', '') == senderId
+          || (rules is map && (!rules.keys().hasAny([senderId])
+            || (rules[senderId] is list && recipientIds.hasOnly(rules[senderId])))));
+    }
+
+    function validNewVideoAssignment(familyId) {
+      return request.resource.data.senderId == request.auth.uid
+        && request.resource.data.sender.id == request.auth.uid
+        && request.resource.data.get('comments', []) == []
+        && senderMayAssign(familyId, request.auth.uid, request.resource.data.recipientIds);
+    }
+
+    function validVideoAssignmentUpdate(familyId) {
+      return request.resource.data.senderId == resource.data.senderId
+        && request.resource.data.sender.id == resource.data.sender.id
+        && request.resource.data.get('comments', []) == []
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'recipientIds', 'recipients', 'url', 'sourceVideoId', 'embedUrl',
+            'localVideoUrl', 'mediaReference', 'directStreamUrl', 'subscriptionId',
+            'title', 'summary', 'thumbnailUrl', 'platform'
+          ])
+          || senderMayAssign(familyId, request.auth.uid, request.resource.data.recipientIds));
+    }
+
+    function validSubscriptionAssignment(familyId) {
+      return senderMayAssign(familyId, request.auth.uid, request.resource.data.get('recipientIds', []));
+    }
+
+    function validNewChildWish(wishId) {
+      return request.resource.data.keys().hasAll([
+          'id', 'text', 'status', 'author', 'authorId', 'authorName', 'contentGeneration'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'id',
+          'text',
+          'status',
+          'author',
+          'authorId',
+          'authorName',
+          'timestamp',
+          'recommendations',
+          'isLoadingRecommendations',
+          'createdAt',
+          'updatedAt',
+          'contentGeneration'
+        ])
+        && request.resource.data.id == wishId
+        && request.resource.data.authorId == request.auth.token.get('childId', '')
+        && request.resource.data.author.id == request.auth.token.get('childId', '')
+        && request.resource.data.authorName is string
+        && request.resource.data.authorName.size() <= 100
+        && request.resource.data.status == 'pending'
+        && request.resource.data.text is string
+        && request.resource.data.text.size() > 0
+        && request.resource.data.text.size() <= 500;
+    }
+
+    // Membership lookup records are authored by the backend. A signed-in user
+    // can inspect only their own mapping and can never edit it directly.
+    match /users/{userId} {
+      allow read: if signedIn() && request.auth.uid == userId;
+      allow write: if false;
+    }
+
+    match /families/{familyId} {
+      // The root document still contains legacy member/email fields, so it is
+      // parent-only. Child bootstrap receives a server-sanitized session.
+      allow read: if isActiveParent(familyId);
+      allow create, delete: if false;
+      allow update: if isActiveParent(familyId) && familyMetadataUpdateIsSafe();
+
+      match /members/{memberId} {
+        allow read: if isActiveParent(familyId)
+          || (isActiveChild(familyId)
+            && request.auth.token.get('childId', '') == memberId);
+        allow write: if false;
+      }
+
+      match /videos/{videoId} {
+        allow read: if isActiveParent(familyId)
+          || childCanReadAssignedVideo(familyId, resource.data);
+        allow create: if isActiveParent(familyId)
+          && familyContentWritesAllowed(familyId)
+          && requestUsesCurrentContentGeneration(familyId)
+          && validNewVideoAssignment(familyId);
+        allow update: if isActiveParent(familyId)
+          && familyContentWritesAllowed(familyId)
+          && requestUsesCurrentContentGeneration(familyId)
+          && validVideoAssignmentUpdate(familyId);
+        // Deletes use the authenticated generation-checked API so an offline
+        // delete from generation N cannot remove a recreated generation N+1 id.
+        allow delete: if false;
+      }
+
+      // Playback and usage are committed through the authenticated backend so
+      // a child cannot forge time, ownership, or parental-control state.
+      match /playback/{playbackId} {
+        allow read: if isActiveParent(familyId)
+          || isOwnChildRecord(familyId, resource.data.childId);
+        allow write: if false;
+      }
+
+      match /usage/{usageId} {
+        allow read: if isActiveParent(familyId)
+          || isOwnChildRecord(familyId, resource.data.childId);
+        allow write: if false;
+      }
+
+      match /wishes/{wishId} {
+        allow read: if isActiveParent(familyId)
+          || isOwnChildRecord(familyId, resource.data.authorId);
+        allow create: if familyContentWritesAllowed(familyId)
+          && requestUsesCurrentContentGeneration(familyId)
+          && (isActiveParent(familyId)
+            || (isActiveChild(familyId) && validNewChildWish(wishId)));
+        allow update: if isActiveParent(familyId)
+          && familyContentWritesAllowed(familyId)
+          && requestUsesCurrentContentGeneration(familyId);
+        allow delete: if false;
+      }
+
+      match /subscriptions/{subscriptionId} {
+        allow read: if isFamilyMember(familyId);
+        allow create: if isActiveParent(familyId)
+          && familyContentWritesAllowed(familyId)
+          && requestUsesCurrentContentGeneration(familyId)
+          && request.resource.data.createdBy == request.auth.uid
+          && validSubscriptionAssignment(familyId);
+        allow update: if isActiveParent(familyId)
+          && familyContentWritesAllowed(familyId)
+          && requestUsesCurrentContentGeneration(familyId)
+          && (get(/databases/$(database)/documents/families/$(familyId)).data.get('ownerId', '') == request.auth.uid
+            || resource.data.get('createdBy', '') == request.auth.uid)
+          && request.resource.data.get('createdBy', '') == resource.data.get('createdBy', '')
+          && (request.resource.data.get('recipientIds', []) == resource.data.get('recipientIds', [])
+            || validSubscriptionAssignment(familyId));
+        allow delete: if false;
+      }
+
+      match /videoNotes/{videoId} {
+        allow read: if isActiveParent(familyId);
+        allow create, update: if isActiveParent(familyId)
+          && familyContentWritesAllowed(familyId)
+          && requestUsesCurrentContentGeneration(familyId)
+          && getAfter(/databases/$(database)/documents/families/$(familyId)/videos/$(videoId)).data.id == videoId
+          && request.resource.data.keys().hasOnly(['comments', 'contentGeneration', 'updatedAt'])
+          && request.resource.data.comments is list
+          && request.resource.data.comments.size() <= 250;
+        allow delete: if false;
+      }
+
+      match /settings/{settingsId} {
+        // Controls are not secrets; children need them to render a locked UI.
+        // Enforcement and usage writes remain server-side.
+        allow read: if isFamilyMember(familyId) && settingsId == 'controls';
+        allow create, update: if isActiveParent(familyId)
+          && familyContentWritesAllowed(familyId)
+          && requestUsesCurrentContentGeneration(familyId);
+        allow delete: if false;
+      }
+
+      // Legacy aggregate data must never be exposed to child sessions because
+      // it mixes every family member's videos, wishes, and usage in one record.
+      match /data/{documentId} {
+        allow read: if isActiveParent(familyId);
+        // The v2 backend retains appData only as a read-only migration/rollback
+        // bridge. Letting an offline legacy client rewrite it could resurrect
+        // content after a generation reset.
+        allow create, update, delete: if false;
+      }
+
+      // Explicit server-only family collections. Firebase Admin SDK writes are
+      // not evaluated by these client rules.
+      match /private/{documentId} {
+        allow read, write: if false;
+      }
+
+      match /privateCredentials/{documentId} {
+        allow read, write: if false;
+      }
+
+      match /notificationTokens/{documentId} {
+        allow read, write: if false;
+      }
+
+      // Deny any future family subcollection until its access policy is added.
+      match /{document=**} {
+        allow read, write: if false;
+      }
+    }
+
+    // Authentication material and abuse-prevention state are always backend-only.
+    match /childCredentials/{documentId} {
+      allow read, write: if false;
+    }
+
+    match /familyInvites/{documentId} {
+      allow read, write: if false;
+    }
+
+    match /activeFamilyInvites/{documentId} {
+      allow read, write: if false;
+    }
+
+    match /authRateLimits/{documentId} {
+      allow read, write: if false;
+    }
+
+    match /apiRateLimits/{documentId} {
+      allow read, write: if false;
+    }
+
+    match /notificationTokenOwners/{documentId} {
+      allow read, write: if false;
+    }
+
+    match /accountDeletionRequests/{documentId} {
+      allow read, write: if false;
+    }
+
+    // Legacy global PIN lookup documents are intentionally sealed.
+    match /pins/{documentId} {
+      allow read, write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

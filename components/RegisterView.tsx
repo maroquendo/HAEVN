@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { registerWithEmail, validatePassword } from '../services/firebase';
-import { HaevnLogo, CloseIcon } from './icons';
+import { HaevnLogo } from './icons';
 
 interface RegisterViewProps {
     onSuccess: () => void;
@@ -14,9 +14,11 @@ const RegisterView: React.FC<RegisterViewProps> = ({ onSuccess, onBackToLogin })
     const [confirmPassword, setConfirmPassword] = useState('');
     const [error, setError] = useState('');
     const [isLoading, setIsLoading] = useState(false);
+    const pendingRef = useRef(false);
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
+        if (pendingRef.current) return;
         setError('');
 
         // Validate inputs
@@ -41,19 +43,21 @@ const RegisterView: React.FC<RegisterViewProps> = ({ onSuccess, onBackToLogin })
             return;
         }
 
+        pendingRef.current = true;
         setIsLoading(true);
         try {
-            await registerWithEmail(email, password, name.trim());
+            await registerWithEmail(email.trim().toLowerCase(), password, name.trim());
             onSuccess();
         } catch (err: any) {
             setError(err.message || 'Registration failed. Please try again.');
         } finally {
+            pendingRef.current = false;
             setIsLoading(false);
         }
     };
 
     return (
-        <div className="flex flex-col h-screen login-background overflow-hidden">
+        <div className="flex flex-col min-h-screen min-h-[100dvh] login-background overflow-y-auto">
             <main className="flex-1 flex flex-col items-center justify-center p-4">
                 <div className="w-full max-w-sm bg-white/90 dark:bg-gray-900/90 backdrop-blur-lg rounded-3xl border border-white/20 shadow-2xl p-8">
                     <div className="flex items-center justify-center mb-6">
@@ -74,6 +78,10 @@ const RegisterView: React.FC<RegisterViewProps> = ({ onSuccess, onBackToLogin })
                             </label>
                             <input
                                 type="text"
+                                aria-label="Your name"
+                                autoComplete="name"
+                                maxLength={100}
+                                required
                                 value={name}
                                 onChange={(e) => setName(e.target.value)}
                                 placeholder="e.g., John Smith"
@@ -88,6 +96,10 @@ const RegisterView: React.FC<RegisterViewProps> = ({ onSuccess, onBackToLogin })
                             </label>
                             <input
                                 type="email"
+                                aria-label="Email address"
+                                autoComplete="email"
+                                autoCapitalize="none"
+                                required
                                 value={email}
                                 onChange={(e) => setEmail(e.target.value)}
                                 placeholder="you@example.com"
@@ -102,6 +114,9 @@ const RegisterView: React.FC<RegisterViewProps> = ({ onSuccess, onBackToLogin })
                             </label>
                             <input
                                 type="password"
+                                aria-label="Password"
+                                autoComplete="new-password"
+                                required
                                 value={password}
                                 onChange={(e) => setPassword(e.target.value)}
                                 placeholder="At least 8 characters"
@@ -116,6 +131,9 @@ const RegisterView: React.FC<RegisterViewProps> = ({ onSuccess, onBackToLogin })
                             </label>
                             <input
                                 type="password"
+                                aria-label="Confirm password"
+                                autoComplete="new-password"
+                                required
                                 value={confirmPassword}
                                 onChange={(e) => setConfirmPassword(e.target.value)}
                                 placeholder="Repeat your password"
@@ -125,7 +143,7 @@ const RegisterView: React.FC<RegisterViewProps> = ({ onSuccess, onBackToLogin })
                         </div>
 
                         {error && (
-                            <div className="p-3 bg-red-100 dark:bg-red-900/30 text-red-600 dark:text-red-400 rounded-xl text-sm">
+                            <div role="alert" className="p-3 bg-red-100 dark:bg-red-900/30 text-red-600 dark:text-red-400 rounded-xl text-sm">
                                 {error}
                             </div>
                         )}
@@ -152,6 +170,7 @@ const RegisterView: React.FC<RegisterViewProps> = ({ onSuccess, onBackToLogin })
                     <div className="mt-6 text-center">
                         <button
                             onClick={onBackToLogin}
+                            disabled={isLoading}
                             className="text-indigo-600 dark:text-indigo-400 hover:underline font-medium text-sm"
                         >
                             Already have an account? Sign in

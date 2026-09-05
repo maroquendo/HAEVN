@@ -1,5 +1,5 @@
 import React, { useMemo } from 'react';
-import { Video, User } from '../types';
+import { Video, User, getVideoPlaybackState } from '../types';
 import VideoCard from './VideoCard';
 import { motion } from 'framer-motion';
 
@@ -7,7 +7,7 @@ interface HistoryViewProps {
   videos: Video[];
   onSelectVideo: (video: Video) => void;
   currentUser: User;
-  onDeleteVideo: (videoId: string) => void;
+  onDeleteVideo: (videoId: string, video?: Video) => void;
   searchQuery?: string;
 }
 
@@ -30,9 +30,9 @@ const HistoryView: React.FC<HistoryViewProps> = ({ videos, onSelectVideo, curren
   const watchedVideos = useMemo(() => {
     const userVideos = currentUser.role === 'parent'
       ? videos
-      : videos.filter(video => video.recipients.some(r => r.id === currentUser.id));
+      : videos.filter(video => (video.recipientIds || video.recipients.map(r => r.id)).includes(currentUser.id));
       
-    let list = userVideos.filter(v => v.status === 'seen');
+    let list = userVideos.filter(v => getVideoPlaybackState(v, currentUser).status === 'seen');
 
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase().trim();
@@ -72,8 +72,8 @@ const HistoryView: React.FC<HistoryViewProps> = ({ videos, onSelectVideo, curren
           animate="show"
           className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-5"
         >
-          {watchedVideos.map(video => (
-            <motion.div key={video.id} variants={item}>
+          {watchedVideos.map((video, index) => (
+            <motion.div key={`${video.id}:${video.url}:${index}`} variants={item}>
               <VideoCard video={video} onSelect={onSelectVideo} currentUser={currentUser} onDelete={onDeleteVideo} />
             </motion.div>
           ))}

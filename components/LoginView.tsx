@@ -1,18 +1,17 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { signInWithEmail, sendPasswordReset, signInWithGoogle } from '../services/firebase';
-import { HaevnLogo, GoogleIcon, UserIcon } from './icons';
-import ChildLoginView from './ChildLoginView'; // We will use this component, but might need to adjust it to fit if we want it embedded. 
-// Actually, let's keep ChildLoginView as a full view but use state to render it here if "Child" tab is selected.
+import { HaevnLogo, GoogleIcon } from './icons';
+import ChildLoginView, { ChildLoginCredentials } from './ChildLoginView';
 import { User } from '../types';
 
 interface LoginViewProps {
   onLoginSuccess: () => void;
   onRegister: () => void;
   onChildLogin: (childUser: User, familyId: string) => void;
-  verifyPin: (pin: string) => Promise<{ user: User; familyId: string } | null>;
+  verifyCredentials: (credentials: ChildLoginCredentials) => Promise<{ user: User; familyId: string } | null>;
 }
 
-const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, onRegister, onChildLogin, verifyPin }) => {
+const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, onRegister, onChildLogin, verifyCredentials }) => {
   const [activeTab, setActiveTab] = useState<'parent' | 'child'>('parent');
 
   // Parent Auth State
@@ -21,10 +20,12 @@ const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, onRegister, onChi
   const [error, setError] = useState('');
   const [successMessage, setSuccessMessage] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const pendingRef = useRef(false);
   const [showForgotPassword, setShowForgotPassword] = useState(false);
 
   const handleEmailLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (pendingRef.current) return;
     setError('');
     setSuccessMessage('');
 
@@ -33,19 +34,24 @@ const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, onRegister, onChi
       return;
     }
 
+    pendingRef.current = true;
     setIsLoading(true);
     try {
-      await signInWithEmail(email, password);
+      await signInWithEmail(email.trim().toLowerCase(), password);
       onLoginSuccess();
     } catch (err: any) {
       setError(err.message || 'Login failed. Please try again.');
     } finally {
+      pendingRef.current = false;
       setIsLoading(false);
     }
   };
 
   const handleGoogleLogin = async () => {
+    if (pendingRef.current) return;
+    pendingRef.current = true;
     setError('');
+    setSuccessMessage('');
     setIsLoading(true);
     try {
       await signInWithGoogle();
@@ -53,12 +59,14 @@ const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, onRegister, onChi
     } catch (err: any) {
       setError(err.message || 'Google login failed. Please try again.');
     } finally {
+      pendingRef.current = false;
       setIsLoading(false);
     }
   };
 
   const handleForgotPassword = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (pendingRef.current) return;
     setError('');
     setSuccessMessage('');
 
@@ -67,55 +75,48 @@ const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, onRegister, onChi
       return;
     }
 
+    pendingRef.current = true;
     setIsLoading(true);
     try {
-      await sendPasswordReset(email);
+      await sendPasswordReset(email.trim().toLowerCase());
       setSuccessMessage('Password reset email sent! Check your inbox.');
       setShowForgotPassword(false);
     } catch (err: any) {
       setError(err.message || 'Failed to send reset email.');
     } finally {
+      pendingRef.current = false;
       setIsLoading(false);
     }
   };
 
-  // If Child Tab is active, we render the ChildLoginView. 
-  // However, ChildLoginView currently has a full screen background. 
-  // Ideally, we want to maintain the "Tabbed" feel. 
-  // For now, let's just conditionally render the content or the full view.
-  // The user asked for "2 different tabs".
-  // Let's create a wrapper that has the tabs.
-
   if (activeTab === 'child') {
     return (
       <div className="relative">
-        {/* Back button/Tab Switcher overlay on top of ChildLoginView? 
-                 Or simply modify ChildLoginView to have a "Back to Parent" that switches the tab here?
-             */}
         <ChildLoginView
           onLoginSuccess={onChildLogin}
           onBackToParentLogin={() => setActiveTab('parent')}
-          verifyPin={verifyPin}
+          verifyCredentials={verifyCredentials}
         />
-        {/* We overlay a discrete tab switcher if we want, but ChildLoginView has a "Parent" button already. */}
       </div>
     );
   }
 
   return (
-    <div className="flex flex-col h-screen login-background overflow-hidden relative">
+    <div className="flex flex-col min-h-screen min-h-[100dvh] login-background overflow-y-auto relative">
 
       {/* Tab Switcher */}
       <div className="absolute top-4 left-0 right-0 z-10 flex justify-center px-4">
         <div className="bg-white/20 backdrop-blur-md p-1 rounded-full flex space-x-1 shadow-lg border border-white/20">
           <button
             onClick={() => setActiveTab('parent')}
+            disabled={isLoading}
             className={`px-6 py-2 rounded-full font-bold text-sm transition-all ${(activeTab as string) === 'parent' ? 'bg-white text-indigo-600 shadow-sm' : 'text-white hover:bg-white/10'}`}
           >
             Parent
           </button>
           <button
             onClick={() => setActiveTab('child')}
+            disabled={isLoading}
             className={`px-6 py-2 rounded-full font-bold text-sm transition-all ${(activeTab as string) === 'child' ? 'bg-white text-indigo-600 shadow-sm' : 'text-white hover:bg-white/10'}`}
           >
             Child
@@ -123,7 +124,7 @@ const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, onRegister, onChi
         </div>
       </div>
 
-      <main className="flex-1 flex flex-col items-center justify-center p-4">
+      <main className="flex-1 flex flex-col items-center justify-center px-4 pt-24 pb-8">
         <div className="w-full max-w-sm bg-white/90 dark:bg-gray-900/90 backdrop-blur-lg rounded-3xl border border-white/20 shadow-2xl p-8 pt-10">
           <div className="flex items-center justify-center mb-4">
             <HaevnLogo className="w-40 h-auto" />
@@ -139,6 +140,10 @@ const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, onRegister, onChi
                 <div>
                   <input
                     type="email"
+                    aria-label="Parent email"
+                    autoComplete="email"
+                    autoCapitalize="none"
+                    required
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     placeholder="Parent Email"
@@ -150,6 +155,9 @@ const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, onRegister, onChi
                 <div>
                   <input
                     type="password"
+                    aria-label="Password"
+                    autoComplete="current-password"
+                    required
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="Password"
@@ -159,19 +167,20 @@ const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, onRegister, onChi
                 </div>
 
                 {error && (
-                  <div className="p-3 bg-red-100 dark:bg-red-900/30 text-red-600 dark:text-red-400 rounded-xl text-sm">
+                  <div role="alert" className="p-3 bg-red-100 dark:bg-red-900/30 text-red-600 dark:text-red-400 rounded-xl text-sm">
                     {error}
                   </div>
                 )}
 
                 {successMessage && (
-                  <div className="p-3 bg-green-100 dark:bg-green-900/30 text-green-600 dark:text-green-400 rounded-xl text-sm">
+                  <div role="status" className="p-3 bg-green-100 dark:bg-green-900/30 text-green-600 dark:text-green-400 rounded-xl text-sm">
                     {successMessage}
                   </div>
                 )}
 
                 <button
                   type="submit"
+                  aria-label={isLoading ? 'Signing in…' : 'Sign In'}
                   disabled={isLoading}
                   className="w-full p-3 bg-indigo-600 text-white font-bold rounded-xl hover:bg-indigo-700 disabled:bg-indigo-400 disabled:cursor-not-allowed transition-all shadow-lg hover:shadow-indigo-500/30 flex items-center justify-center"
                 >
@@ -189,6 +198,7 @@ const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, onRegister, onChi
               <div className="mt-4 text-center">
                 <button
                   onClick={() => setShowForgotPassword(true)}
+                  disabled={isLoading}
                   className="text-sm text-gray-500 dark:text-gray-400 hover:text-indigo-600 dark:hover:text-indigo-400"
                 >
                   Forgot password?
@@ -216,6 +226,7 @@ const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, onRegister, onChi
               <div className="mt-6 text-center space-y-2">
                 <button
                   onClick={onRegister}
+                  disabled={isLoading}
                   className="text-indigo-600 dark:text-indigo-400 hover:underline font-medium text-sm"
                 >
                   Create a new account
@@ -231,6 +242,10 @@ const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, onRegister, onChi
               <div>
                 <input
                   type="email"
+                  aria-label="Reset email address"
+                  autoComplete="email"
+                  autoCapitalize="none"
+                  required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="Email address"
@@ -240,7 +255,7 @@ const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, onRegister, onChi
               </div>
 
               {error && (
-                <div className="p-3 bg-red-100 dark:bg-red-900/30 text-red-600 dark:text-red-400 rounded-xl text-sm">
+                <div role="alert" className="p-3 bg-red-100 dark:bg-red-900/30 text-red-600 dark:text-red-400 rounded-xl text-sm">
                   {error}
                 </div>
               )}
@@ -255,6 +270,7 @@ const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, onRegister, onChi
 
               <button
                 type="button"
+                disabled={isLoading}
                 onClick={() => { setShowForgotPassword(false); setError(''); }}
                 className="w-full text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 text-sm"
               >
@@ -264,7 +280,6 @@ const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, onRegister, onChi
           )}
         </div>
 
-        {/* Removed the large bottom "I'm a Child" button since we have tabs now */}
       </main>
     </div>
   );

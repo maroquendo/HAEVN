@@ -2,7 +2,7 @@ import React from 'react';
 import { LockIcon, ClockIcon } from './icons';
 
 interface LockedScreenViewProps {
-  reason: 'timeLimit' | 'schedule';
+  reason: 'timeLimit' | 'schedule' | 'sync';
 }
 
 const messages = {
@@ -15,7 +15,12 @@ const messages = {
         icon: <LockIcon className="w-16 h-16 text-indigo-400" />,
         title: "It's Rest Time!",
         description: "The video library is closed for now. It's time for other activities, like playing outside or reading a book. Come back later!"
-    }
+    },
+    sync: {
+        icon: <LockIcon className="w-16 h-16 text-indigo-400" />,
+        title: "Checking Your Watch Time",
+        description: "Videos stay paused until HAEVN can safely confirm your schedule and screen-time limit. Check the connection and try again shortly."
+    },
 }
 
 const LockedScreenView: React.FC<LockedScreenViewProps> = ({ reason }) => {
