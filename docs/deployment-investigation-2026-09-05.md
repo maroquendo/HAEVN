@@ -55,6 +55,18 @@ Never print or save access tokens in investigation output.
   during this investigation. Firestore data/migration state remains unverified
   while its API is disabled; do not assume existing family data is empty.
 
+### DNS correction completed
+
+After the owner signed in to Namecheap, the obsolete apex A record
+`199.36.158.95` was changed to an apex TXT record containing
+`hosting-site=gen-lang-client-0636949609`. The correct A record
+`199.36.158.100`, the `www` CNAME, and the existing email SPF record were retained.
+Namecheap confirmed the saved record; direct queries to its authoritative DNS
+server confirmed both the single correct A address and the new TXT value.
+The immediate HTTPS check still failed certificate validation, so certificate
+renewal/propagation must be verified separately. This DNS repair does not publish
+the saved application update and did not enable billing.
+
 ## Local verification during this investigation
 
 Frontend tests passed (181 tests in 28 files), `npx tsc --noEmit` passed, and the
