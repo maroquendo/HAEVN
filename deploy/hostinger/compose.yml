@@ -1,0 +1,59 @@
+name: haevn
+
+services:
+  api:
+    build:
+      context: ../../functions
+    image: haevn-api:${HAEVN_RELEASE:?Set HAEVN_RELEASE}
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 60s
+    env_file: /opt/haevn/shared/secrets/runtime.env
+    environment:
+      NODE_ENV: production
+      PORT: "8080"
+      BACKGROUND_STATE_DIR: /data/state
+    ports:
+      - "127.0.0.1:3101:8080"
+    volumes:
+      - /opt/haevn/shared/media:/data/media
+      - /opt/haevn/shared/state:/data/state
+      - /opt/haevn/shared/secrets/firebase-admin.json:/run/secrets/firebase-admin.json:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 768m
+    cpus: 0.5
+    pids_limit: 100
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+  media:
+    build:
+      context: ../../execution
+    image: haevn-media:${HAEVN_RELEASE:?Set HAEVN_RELEASE}
+    restart: unless-stopped
+    init: true
+    env_file: /opt/haevn/shared/secrets/runtime.env
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8080"
+    ports:
+      - "127.0.0.1:9123:8080"
+    volumes:
+      - /opt/haevn/shared/media:/data/media
+      - /opt/haevn/shared/secrets/firebase-admin.json:/run/secrets/firebase-admin.json:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 2g
+    cpus: 1.0
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}

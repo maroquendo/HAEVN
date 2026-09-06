@@ -1,5 +1,6 @@
 import { FieldValue, Timestamp, type DocumentReference, type Query, type QueryDocumentSnapshot } from 'firebase-admin/firestore';
-import { adminAuth, adminDb, adminStorage } from './admin';
+import { adminAuth, adminDb } from './admin';
+import { listFamilyMediaObjects } from './mediaStorage';
 import { HttpError } from './http';
 import { sha256 } from './security';
 
@@ -226,11 +227,7 @@ const listGlobalFamilyDocuments = async (familyId: string): Promise<QueryDocumen
 };
 
 const listFamilyMedia = async (familyId: string) => {
-  const [files] = await adminStorage.bucket().getFiles({
-    prefix: `families/${familyId}/media/`,
-    maxResults: MAX_MEDIA_OBJECTS + 1,
-    autoPaginate: false,
-  });
+  const files = await listFamilyMediaObjects(familyId, MAX_MEDIA_OBJECTS + 1);
   if (files.length > MAX_MEDIA_OBJECTS) {
     throw new HttpError(
       409,
@@ -244,7 +241,14 @@ const listFamilyMedia = async (familyId: string) => {
 const deleteFamilyMedia = async (files: Awaited<ReturnType<typeof listFamilyMedia>>): Promise<void> => {
   for (let offset = 0; offset < files.length; offset += MEDIA_DELETE_CONCURRENCY) {
     await Promise.all(files.slice(offset, offset + MEDIA_DELETE_CONCURRENCY)
-      .map(file => file.delete({ ignoreNotFound: true })));
+      .map(async file => {
+        try {
+          const metadata = await file.metadata();
+          await file.delete(metadata.generation);
+        } catch (error) {
+          if ((error as { code?: unknown }).code !== 'ENOENT' && Number((error as { code?: unknown }).code) !== 404) throw error;
+        }
+      }));
   }
 };
 

@@ -1,10 +1,16 @@
-name: Verify and Deploy HAEVN
+name: Verify HAEVN and Publish Static Website
 
 on:
   pull_request:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      deploy_static:
+        description: Publish the website and Firestore rules after the Hostinger backend is ready
+        type: boolean
+        required: true
+        default: false
 
 permissions:
   contents: read
@@ -77,10 +83,13 @@ jobs:
         run: npx --yes firebase-tools@14.17.0 emulators:exec --only firestore --project demo-haevn-rules "npm --prefix functions run test:rules"
 
   deploy:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy_static && github.ref == 'refs/heads/main'
     needs: verify
     runs-on: ubuntu-latest
     environment: production
+    concurrency:
+      group: haevn-static-production
+      cancel-in-progress: false
     permissions:
       contents: read
       id-token: write
@@ -101,18 +110,15 @@ jobs:
         env:
           GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           GCP_DEPLOY_SERVICE_ACCOUNT: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
-          MEDIA_STORAGE_BUCKET: ${{ vars.MEDIA_STORAGE_BUCKET }}
-          MEDIA_RUNTIME_SERVICE_ACCOUNT: ${{ vars.MEDIA_RUNTIME_SERVICE_ACCOUNT }}
           ANDROID_APP_LINK_SHA256_CERT_FINGERPRINT: ${{ vars.ANDROID_APP_LINK_SHA256_CERT_FINGERPRINT }}
         run: |
           node <<'NODE'
           const required = [
             'GCP_WORKLOAD_IDENTITY_PROVIDER', 'GCP_DEPLOY_SERVICE_ACCOUNT',
-            'MEDIA_STORAGE_BUCKET', 'MEDIA_RUNTIME_SERVICE_ACCOUNT',
           ];
           const missing = required.filter(name => !process.env[name]?.trim());
           if (missing.length) {
-            throw new Error(`Missing production configuration: ${missing.join(', ')}. Create/configure the GitHub production environment under Settings > Environments > production > Environment variables; see docs/production-readiness.md. No cloud deployment has started.`);
+            throw new Error(`Missing production configuration: ${missing.join(', ')}. Configure the GitHub production environment with the existing short-lived Firebase deployment identity; see docs/production-readiness.md. No deployment has started.`);
           }
           const fingerprint = (process.env.ANDROID_APP_LINK_SHA256_CERT_FINGERPRINT || '').trim();
           if (fingerprint && !/^(?:[0-9A-Fa-f]{2}:){31}[0-9A-Fa-f]{2}$/.test(fingerprint)) {
@@ -188,9 +194,6 @@ jobs:
           workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
 
-      - name: Set up Google Cloud
-        uses: google-github-actions/setup-gcloud@v3
-
       - name: Install release dependencies
         run: |
           npm ci
@@ -199,72 +202,69 @@ jobs:
       - name: Require private-note and credential migration before release
         run: node scripts/migrate-firestore.mjs --project gen-lang-client-0636949609 --check-video-notes
 
-      - name: Deploy authenticated media service
-        id: deploy-media
-        uses: google-github-actions/deploy-cloudrun@v3
-        with:
-          service: haevn-media
-          region: us-central1
-          source: ./execution
-          env_vars: |
-            MEDIA_AUTH_REQUIRED=true
-            MEDIA_REQUIRE_APP_CHECK=false
-            FIREBASE_PROJECT_ID=gen-lang-client-0636949609
-            MEDIA_STORAGE_BUCKET=${{ vars.MEDIA_STORAGE_BUCKET }}
-            MEDIA_CORS_ORIGINS=https://gotohaevn.com,https://www.gotohaevn.com,https://localhost,http://localhost,capacitor://localhost
-          flags: >-
-            --allow-unauthenticated
-            --service-account=${{ vars.MEDIA_RUNTIME_SERVICE_ACCOUNT }}
-            --concurrency=4
-            --cpu=2
-            --memory=4Gi
-            --timeout=1500
-
-      - name: Apply private media CORS policy
-        run: gcloud storage buckets update "gs://${{ vars.MEDIA_STORAGE_BUCKET }}" --cors-file=execution/storage-cors.json
-
-      - name: Build web and native assets
-        env:
-          VITE_MEDIA_API_URL: ${{ steps.deploy-media.outputs.url }}
-          VITE_NATIVE_MEDIA_API_URL: ${{ steps.deploy-media.outputs.url }}
-          VITE_NATIVE_API_BASE_URL: https://gotohaevn.com
-          VITE_APP_BASE_URL: https://gotohaevn.com
-          VITE_FIREBASE_VAPID_KEY: ${{ vars.FIREBASE_VAPID_KEY }}
-          VITE_RECAPTCHA_ENTERPRISE_SITE_KEY: ${{ vars.FIREBASE_RECAPTCHA_ENTERPRISE_SITE_KEY }}
-        run: npm run build
-
-      - name: Deploy rules, indexes, Functions, and Hosting
-        run: npx --yes firebase-tools@14.17.0 deploy --only firestore:indexes,firestore:rules,storage,functions,hosting --project gen-lang-client-0636949609 --non-interactive
-
-      - name: Recheck private data after restrictive rules are deployed
-        run: node scripts/migrate-firestore.mjs --project gen-lang-client-0636949609 --check-video-notes
-
-      - name: Verify deployed health endpoints
-        env:
-          MEDIA_URL: ${{ steps.deploy-media.outputs.url }}
+      # Backend deployment is separate and uses the existing Hostinger VPS. This
+      # workflow never provisions Functions, Cloud Run, or Cloud Storage.
+      - name: Require a ready Hostinger API and private media service
         run: |
           node <<'NODE'
           const readHealth = async url => {
             const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(20_000) });
             if (response.status !== 200 || !(response.headers.get('content-type') || '').includes('application/json')) {
-              throw new Error(`${url} must return HTTP 200 JSON; verify the service and Firebase Hosting rewrite, including the apex domain.`);
+              throw new Error(`${url} must return HTTP 200 JSON before publishing the website.`);
             }
             return response.json();
           };
           (async () => {
-            const media = await readHealth(`${process.env.MEDIA_URL.replace(/\/$/, '')}/api/haevn/health`);
+            const api = await readHealth('https://haevn-api.srv1306301.hstgr.cloud/api/ready');
+            if (api.service !== 'haevn-api' || api.ok !== true) {
+              throw new Error('Hostinger API health check failed.');
+            }
+            const media = await readHealth('https://haevn-api.srv1306301.hstgr.cloud/api/haevn/health');
             if (media.service !== 'haevn-media-server' || media.status !== 'ok'
               || media.authenticationRequired !== true || media.durableMediaQuotasRequired !== true
               || media.ytDlpAvailable !== true || media.ffmpegAvailable !== true
               || media.firebaseAdminAvailable !== true || media.firebaseFirestoreAvailable !== true
-              || media.cloudStorageConfigured !== true) {
-              throw new Error('Media health check did not confirm an authenticated, configured, ready HAEVN media service.');
+              || media.storageBackend !== 'local' || media.localStorageConfigured !== true) {
+              throw new Error('Hostinger media service must confirm authentication, quotas, processing tools, and private local storage.');
             }
-            const api = await readHealth('https://gotohaevn.com/api/health');
-            if (api.service !== 'haevn-api' || api.ok !== true) {
-              throw new Error('Hosted Functions health check did not confirm a healthy HAEVN API.');
+            console.log('Verified the Hostinger API and private media service.');
+          })().catch(error => { console.error(error.message); process.exitCode = 1; });
+          NODE
+
+      - name: Build web and native assets
+        env:
+          VITE_API_BASE_URL: https://haevn-api.srv1306301.hstgr.cloud
+          VITE_MEDIA_API_URL: https://haevn-api.srv1306301.hstgr.cloud
+          VITE_NATIVE_MEDIA_API_URL: https://haevn-api.srv1306301.hstgr.cloud
+          VITE_NATIVE_API_BASE_URL: https://haevn-api.srv1306301.hstgr.cloud
+          VITE_APP_BASE_URL: https://gotohaevn.com
+          VITE_FIREBASE_VAPID_KEY: ${{ vars.FIREBASE_VAPID_KEY }}
+          VITE_RECAPTCHA_ENTERPRISE_SITE_KEY: ${{ vars.FIREBASE_RECAPTCHA_ENTERPRISE_SITE_KEY }}
+        run: npm run build
+
+      - name: Publish static Hosting and Firestore rules and indexes
+        run: npx --yes firebase-tools@14.17.0 deploy --only firestore:indexes,firestore:rules,hosting --project gen-lang-client-0636949609 --non-interactive
+
+      - name: Recheck private data after restrictive rules are deployed
+        run: node scripts/migrate-firestore.mjs --project gen-lang-client-0636949609 --check-video-notes
+
+      - name: Verify the published website and API fallback behavior
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const get = path => fetch(`https://gotohaevn.com${path}`, { redirect: 'error', signal: AbortSignal.timeout(20_000) });
+          (async () => {
+            for (const [path, file] of [['/', 'dist/index.html'], ['/sw.js', 'dist/sw.js']]) {
+              const response = await get(path);
+              if (response.status !== 200 || await response.text() !== fs.readFileSync(file, 'utf8')) {
+                throw new Error(`${path} does not match the website build from this release.`);
+              }
             }
-            console.log('Verified healthy JSON responses from the media service and hosted Functions API.');
+            for (const path of ['/api/health', '/api/haevn/health', '/media/missing.mp4']) {
+              const response = await get(path);
+              if (response.status !== 404) throw new Error(`${path} must not serve the SPA or an old cloud backend.`);
+            }
+            console.log('Verified the released website, service worker, and excluded API/media routes.');
           })().catch(error => { console.error(error.message); process.exitCode = 1; });
           NODE
 

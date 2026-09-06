@@ -1,5 +1,22 @@
 # HAEVN media service deployment
 
+**Current production design, September 6, 2026:** use
+[Hostinger operations](../docs/hostinger-operations.md) and
+[`deploy/hostinger`](../deploy/hostinger/). The Python service runs on the existing
+VPS with `MEDIA_STORAGE_BACKEND=local`, persistent private media, one processing
+job at a time, and public origin
+`https://haevn-api.srv1306301.hstgr.cloud`. Firebase ID-token and family/video
+authorization remain required. Google Cloud billing is disabled; neither Cloud
+Run nor Cloud Storage is used by the active deployment. This page does not
+establish that the website update has been published.
+
+## Historical Cloud Run / Cloud Storage alternative — inactive
+
+The material below documents the earlier cloud-hosted proposal. Its bucket,
+Cloud Run, IAM, workflow, same-origin routing, and cloud health expectations are
+**not current deployment instructions**. Consult the active runbook for current
+storage limits, readiness fields, secret handling, and rollback.
+
 The media service verifies Firebase ID tokens, confirms family and saved-video
 access in Firestore, downloads supported video URLs under fixed resource limits,
 normalizes them to fast-start H.264/AAC MP4, and stores finished files below

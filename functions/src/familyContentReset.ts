@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
-import { adminDb, adminStorage } from './admin';
+import { adminDb } from './admin';
+import { deleteFamilyMediaBeforeGeneration } from './mediaStorage';
 import { familyContentGeneration } from './familyContentBarrier';
 import { HttpError } from './http';
 
@@ -225,10 +226,7 @@ export const resetFamilyContent = async (
       });
     });
 
-    await adminStorage.bucket().deleteFiles({
-      prefix: `families/${familyId}/media/`,
-      force: true,
-    });
+    await deleteFamilyMediaBeforeGeneration(familyId, lease.contentGeneration);
 
     const controlsRef = adminDb.doc(`families/${familyId}/settings/controls`);
     const legacyDataRef = adminDb.doc(`families/${familyId}/data/appData`);

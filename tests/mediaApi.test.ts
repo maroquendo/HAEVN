@@ -58,7 +58,7 @@ describe('media API client', () => {
     );
   });
 
-  it('sends a family routing hint and requests durable object storage', async () => {
+  it('sends a family routing hint and lets the server select durable storage', async () => {
     apiFetchMock.mockResolvedValue({ success: true, videoUrl: 'https://storage.test/video' });
 
     await downloadCleanMedia('https://youtu.be/gBq2H2a5_5k', 'family_123', 5);
@@ -68,7 +68,6 @@ describe('media API client', () => {
       url: 'https://youtu.be/gBq2H2a5_5k',
       family_id: 'family_123',
       contentGeneration: 5,
-      upload_to_firebase: true,
     });
     expect(options).toMatchObject({
       auth: true,

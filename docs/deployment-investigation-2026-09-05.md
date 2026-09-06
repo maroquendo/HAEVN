@@ -1,5 +1,35 @@
 # Deployment investigation — September 5, 2026
 
+## Current outcome — September 6, 2026
+
+The owner selected the existing Hostinger VPS. The active design and operational
+instructions are now in [Hostinger operations](hostinger-operations.md): Node API
+and private local media at `https://haevn-api.srv1306301.hstgr.cloud`, with static
+Firebase Hosting, Authentication, and Firestore. The default Firestore database
+was created in `us-central1` and reports `freeTier: true`; billing remains
+disabled. The GitHub `production` environment, main-only deployment policy, and
+short-lived Workload Identity Federation identity are now configured.
+
+Backend HTTPS readiness was verified: the Node API and authenticated local media
+service returned healthy JSON. The initial backend release is
+`20260906-hostinger-01`. Firestore rules and indexes were submitted, with composite
+indexes still building at this checkpoint; application smoke verification and
+website publication remained pending.
+
+The frontend and manual static-release workflow target the Hostinger backend.
+The source changes passed 190 frontend tests, TypeScript, and production build;
+29 affected tests and the build were rerun after selecting the final backend
+hostname. Publication and live application verification are tracked separately:
+**this update does not claim that the new website is live**.
+
+The findings and recovery order below are the September 5 investigation record.
+They describe the old release and the then-unprovisioned Google Cloud design;
+they are not current provisioning instructions. In particular, the absent
+production environment and unavailable Firestore findings have been superseded,
+and the active client requires the Hostinger API rather than deployed Functions.
+
+## Original investigation record
+
 The current source changes existed on disk but were absent from GitHub and
 production when this investigation started. The earlier audit tested local
 source; it did not publish a release.

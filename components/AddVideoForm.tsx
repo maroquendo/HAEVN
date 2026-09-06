@@ -230,23 +230,20 @@ const AddVideoForm: React.FC<AddVideoFormProps> = ({
     try {
       const summary = await summarizeVideoContent(description);
       revalidateRecipients();
-      let localVideoUrl: string | undefined = undefined;
       let mediaReference: string | undefined = undefined;
-      let mediaUrlExpiresAt: string | undefined = undefined;
       let playbackMode: 'embed' | 'local' = 'embed';
 
       if (downloadLocally || strictPrivacy) {
         setLoadingMessage('Creating a clean video and saving it securely...');
         try {
           const result = await downloadCleanMedia(cleanUrl, familyId, contentGeneration);
-          const playbackUrl = result.videoUrl || result.localVideoUrl;
-          if (result.success && playbackUrl) {
-            localVideoUrl = playbackUrl;
+          if (result.success && result.mediaReference) {
+            // Download URLs authorize the preparing parent. Save only the stable
+            // reference so each viewer obtains their own authorized playback URL.
             mediaReference = result.mediaReference;
-            mediaUrlExpiresAt = result.videoUrlExpiresAt;
             playbackMode = 'local';
           } else {
-            throw new Error('The clean media service did not return a playable stream.');
+            throw new Error('The clean media service did not return a saved media reference.');
           }
         } catch (downloadErr) {
           console.warn('Clean media processing was unavailable.', downloadErr);
@@ -276,9 +273,7 @@ const AddVideoForm: React.FC<AddVideoFormProps> = ({
         platform: parsed.platform,
         embedUrl: embedUrl || undefined,
         thumbnailUrl: thumbnailUrl || parsed.thumbnailUrl || undefined,
-        localVideoUrl,
         mediaReference,
-        mediaUrlExpiresAt,
         playbackMode,
         contentGeneration,
         reactions: {

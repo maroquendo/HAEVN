@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     MEDIA_LOCAL_DIR=/tmp/haevn-media
 
 RUN apt-get update \
-    && apt-get install --no-install-recommends -y ca-certificates ffmpeg \
+    && apt-get install --no-install-recommends -y ca-certificates ffmpeg util-linux \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 haevn \
     && mkdir -p /tmp/haevn-media \
@@ -16,7 +16,7 @@ RUN apt-get update \
 WORKDIR /app
 COPY requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir --requirement requirements.txt
-COPY server.py ./server.py
+COPY server.py local_media.py ./
 
 USER haevn
 EXPOSE 8080

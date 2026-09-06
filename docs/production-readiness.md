@@ -1,14 +1,23 @@
 # HAEVN production readiness and operations
 
-This runbook covers the infrastructure implemented in this repository. The
-checked-in GitHub Actions workflow verifies every pull request and deploys the
-production stack from `main`: Cloud Run, bucket CORS, optional Android App Links metadata,
-the web bundle configured with browser/native API endpoints, Firestore rules and
-indexes, Storage rules, Functions, and Firebase Hosting. Verification also syncs
-Capacitor and assembles a debug-signed Android APK; deployment does not sign or
-publish a release binary. The workflow depends on production environment variables,
-secrets, IAM, Firebase provider configuration, DNS, and mobile signing that cannot
-be created safely by the repository alone.
+**Active deployment, September 6, 2026:** follow
+[Hostinger operations](hostinger-operations.md). The existing VPS runs the Node
+API and private local media service at
+`https://haevn-api.srv1306301.hstgr.cloud`. Firebase supplies static Hosting,
+Authentication, and the default `us-central1` Firestore database with
+`freeTier: true`; Google Cloud billing remains disabled. The current GitHub
+workflow verifies changes and publishes only Hosting plus Firestore rules/indexes
+through a guarded manual run on `main`. Website publication must be verified
+separately; this document does not declare the updated site live.
+
+## Historical Google Cloud alternative — inactive
+
+The sections below preserve the earlier Functions, Cloud Run, and Cloud Storage
+proposal and its migration design for reference. Their cloud-provisioning,
+scheduled-function, TTL, IAM, and deployment commands are **not current Hostinger
+instructions**. Statements below about an unknown Firestore location or required
+Cloud Storage and Functions reflect that earlier design. Use the active runbook
+for present infrastructure, limits, secrets, readiness, and rollback.
 
 ## 1. Data location and ownership
 

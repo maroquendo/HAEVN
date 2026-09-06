@@ -109,9 +109,8 @@ const loadYouTubeIframeApi = (): Promise<void> => {
 
 export const isMediaUrlFresh = (url?: string, expiresAt?: string, now = Date.now()): boolean => {
   if (!url) return false;
-  // Callers that can derive a durable media reference separately require an
-  // expiry before trusting the URL. This generic helper preserves local-only
-  // development URLs that intentionally have no refresh contract.
+  // This generic helper preserves local-only development URLs that intentionally
+  // have no refresh contract. Reference-backed streams are authorized separately.
   if (!expiresAt) return true;
   const expiry = Date.parse(expiresAt);
   return Number.isFinite(expiry) && expiry - now > MEDIA_URL_REFRESH_BUFFER_MS;
@@ -122,7 +121,7 @@ export const canReuseMediaUrl = (
   expiresAt?: string,
   mediaReference?: string,
   now = Date.now()
-): boolean => isMediaUrlFresh(url, expiresAt, now) && (!mediaReference || Boolean(expiresAt));
+): boolean => !mediaReference && isMediaUrlFresh(url, expiresAt, now);
 
 const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
   video,
@@ -696,11 +695,17 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
     commitVideoUpdate(updatedVideo);
   };
 
-  // Prefer an offline blob. Otherwise refresh the short-lived cloud URL before
-  // it expires, then cache the stream for offline tablet playback.
+  // Prefer this viewer's scoped offline blob. Reference-backed streams always
+  // obtain a URL authorized for the current viewer, even if a saved parent URL
+  // has not expired. Never use a stored capability as a fallback on denial.
   useEffect(() => {
     let isMounted = true;
     lastMediaRefreshAttemptAtRef.current = 0;
+    setCachedStreamUrl(null);
+    setResolvedStreamUrl(canReuseMediaUrl(video.localVideoUrl, video.mediaUrlExpiresAt, mediaReference)
+      ? video.localVideoUrl || null
+      : null);
+    setIsResolvingMedia(Boolean(mediaReference));
     const initMediaCache = async () => {
       try {
         const cachedUrl = await getCachedVideoUrl(cacheScope, video.id);
@@ -757,7 +762,7 @@ const VideoPlayerView: React.FC<VideoPlayerViewProps> = ({
       if (cachedObjectUrlRef.current) URL.revokeObjectURL(cachedObjectUrlRef.current);
       cachedObjectUrlRef.current = null;
     };
-  }, [video.id, video.localVideoUrl, video.mediaUrlExpiresAt, video.title, mediaReference, cacheScope, contentGeneration]);
+  }, [video.id, video.localVideoUrl, video.mediaUrlExpiresAt, video.title, mediaReference, cacheScope, contentGeneration, currentUser.id]);
 
   const handleCleanMediaError = async () => {
     stopWatchTimer();

@@ -9,6 +9,8 @@ result. Local filesystem streaming remains available for development.
 from __future__ import annotations
 
 import asyncio
+import base64
+import errno
 import hashlib
 import hmac
 import json
@@ -20,6 +22,7 @@ import shutil
 import signal
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -32,6 +35,8 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field, StrictInt
+
+import local_media
 
 try:  # Optional only so pure helper tests can run before dependencies are installed.
     import firebase_admin
@@ -68,7 +73,8 @@ logging.basicConfig(
 )
 
 BASE_DIR = Path(__file__).resolve().parent
-MEDIA_DIR = Path(os.getenv("MEDIA_LOCAL_DIR", str(BASE_DIR / "media"))).resolve()
+# Retain linked components for the durable store's explicit symlink rejection.
+MEDIA_DIR = Path(os.path.abspath(os.getenv("MEDIA_LOCAL_DIR", str(BASE_DIR / "media"))))
 MEDIA_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -116,10 +122,19 @@ STORAGE_BUCKET = (
 ).strip()
 PUBLIC_BASE_URL = os.getenv("MEDIA_PUBLIC_BASE_URL", "").strip().rstrip("/")
 MEDIA_SIGNING_SECRET = os.getenv("MEDIA_SIGNING_SECRET", "").encode("utf-8")
+STORAGE_BACKEND = os.getenv("MEDIA_STORAGE_BACKEND", "cloud").strip().lower()
+if STORAGE_BACKEND not in {"cloud", "local"}:
+    raise RuntimeError("MEDIA_STORAGE_BACKEND must be cloud or local")
+LOCAL_TOTAL_BYTES = _env_quota_int("MEDIA_LOCAL_MAX_TOTAL_BYTES", 20 * 1024**3)
+LOCAL_FAMILY_BYTES = _env_quota_int("MEDIA_LOCAL_MAX_FAMILY_BYTES", 5 * 1024**3)
+LOCAL_FREE_FLOOR_BYTES = _env_quota_int("MEDIA_LOCAL_MIN_FREE_BYTES", 1024**3)
 
 MAX_DURATION_SECONDS = _env_int("MEDIA_MAX_DURATION_SECONDS", 7_200)
 MAX_FILE_BYTES = _env_int("MEDIA_MAX_FILE_BYTES", 500 * 1024 * 1024)
 MAX_CONCURRENT_JOBS = _env_int("MEDIA_MAX_CONCURRENT_JOBS", 2)
+if STORAGE_BACKEND == "local":
+    MAX_CONCURRENT_JOBS = 1
+FFMPEG_THREADS = _env_int("MEDIA_FFMPEG_THREADS", 1 if STORAGE_BACKEND == "local" else 2)
 EXTRACT_TIMEOUT_SECONDS = _env_int("MEDIA_EXTRACT_TIMEOUT_SECONDS", 45)
 DOWNLOAD_TIMEOUT_SECONDS = _env_int("MEDIA_DOWNLOAD_TIMEOUT_SECONDS", 900)
 QUEUE_TIMEOUT_SECONDS = _env_int("MEDIA_QUEUE_TIMEOUT_SECONDS", 20)
@@ -349,6 +364,10 @@ async def run_cmd(
     command: list[str], timeout_seconds: int = EXTRACT_TIMEOUT_SECONDS
 ) -> tuple[int, str, str]:
     """Run a bounded child process and never include its arguments in logs."""
+    if STORAGE_BACKEND == "local" and os.name != "nt":
+        # Applies to provider downloads and all their subprocesses, including
+        # streams whose upstream Content-Length is missing or inaccurate.
+        command = ["prlimit", f"--fsize={MAX_FILE_BYTES}", "--", *command]
     try:
         process = await asyncio.create_subprocess_exec(
             *command,
@@ -359,6 +378,30 @@ async def run_cmd(
     except FileNotFoundError:
         return 127, "", "Required media processor is unavailable"
 
+    limit_exceeded = False
+
+    async def guard_disk():
+        nonlocal limit_exceeded
+        while process.returncode is None:
+            try:
+                used = await asyncio.to_thread(local_media.tree_bytes, MEDIA_DIR / ".tmp")
+                exhausted = used > 4 * MAX_FILE_BYTES or shutil.disk_usage(MEDIA_DIR).free < LOCAL_FREE_FLOOR_BYTES
+            except (OSError, local_media.LocalMediaError):
+                # Fail closed when accounting itself becomes unavailable.
+                exhausted = True
+            if exhausted:
+                limit_exceeded = True
+                if os.name != "nt":
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    process.kill()
+                return
+            await asyncio.sleep(0.2)
+
+    disk_guard = asyncio.create_task(guard_disk()) if STORAGE_BACKEND == "local" else None
     try:
         stdout_bytes, stderr_bytes = await asyncio.wait_for(
             process.communicate(), timeout=timeout_seconds
@@ -383,7 +426,13 @@ async def run_cmd(
             process.kill()
         await asyncio.shield(process.communicate())
         raise
+    finally:
+        if disk_guard is not None:
+            disk_guard.cancel()
+            await asyncio.gather(disk_guard, return_exceptions=True)
 
+    if limit_exceeded:
+        raise HTTPException(status_code=507, detail="Media processing exceeded available disk space.")
     # Bound retained output. yt-dlp JSON is normally far smaller than this.
     stdout = stdout_bytes[-10_000_000:].decode("utf-8", errors="replace")
     stderr = stderr_bytes[-8_192:].decode("utf-8", errors="replace")
@@ -1150,7 +1199,9 @@ async def _download_to_path(
         code, _, _ = await run_cmd(arguments, remaining_seconds())
         return code, find_source(attempt_root)
 
-    with tempfile.TemporaryDirectory(prefix="haevn-media-") as temporary_directory:
+    with tempfile.TemporaryDirectory(
+        prefix="haevn-media-", dir=MEDIA_DIR / ".tmp" if STORAGE_BACKEND == "local" else None
+    ) as temporary_directory:
         temporary_root = Path(temporary_directory)
         code, source_path = await download_attempt(
             temporary_root / "sponsorblock", remove_sponsors=True
@@ -1159,6 +1210,8 @@ async def _download_to_path(
             if code == 124 or time.monotonic() >= deadline:
                 raise HTTPException(status_code=504, detail="Media processing timed out.")
             LOGGER.info("SponsorBlock download failed; retrying without SponsorBlock")
+            # Release failed fragments before a second attempt consumes space.
+            shutil.rmtree(temporary_root / "sponsorblock")
             code, source_path = await download_attempt(
                 temporary_root / "fallback", remove_sponsors=False
             )
@@ -1215,6 +1268,10 @@ async def _download_to_path(
                 "-y",
                 "-i",
                 str(source_path),
+                "-threads",
+                str(FFMPEG_THREADS),
+                "-filter_threads",
+                str(FFMPEG_THREADS),
                 "-map",
                 "0:v:0",
                 "-map",
@@ -1419,7 +1476,11 @@ def _delete_cloud_media_generation_sync(
     blob.delete(if_generation_match=object_generation, timeout=60)
 
 
-def _signed_local_url(request: Request, family_id: str, filename: str) -> tuple[str, str]:
+def _signed_local_url(
+    request: Request, family_id: str, filename: str, *,
+    principal: Optional[Principal] = None, content_generation: Optional[int] = None,
+    object_generation: Optional[str] = None, video_id: str = "",
+) -> tuple[str, str]:
     base_url = PUBLIC_BASE_URL or str(request.base_url).rstrip("/")
     path = f"/media/{quote(family_id, safe='')}/{quote(filename, safe='')}"
     expires_at = datetime.now(timezone.utc) + timedelta(seconds=LOCAL_URL_TTL_SECONDS)
@@ -1428,23 +1489,74 @@ def _signed_local_url(request: Request, family_id: str, filename: str) -> tuple[
     if not MEDIA_SIGNING_SECRET:
         raise HTTPException(
             status_code=503,
-            detail="Local media signing is not configured. Configure Cloud Storage for production.",
+            detail="Local media signing is not configured.",
         )
     expires = int(expires_at.timestamp())
-    payload = f"{family_id}/{filename}:{expires}".encode("utf-8")
+    context = ""
+    if STORAGE_BACKEND == "local":
+        if principal is None or content_generation is None or object_generation is None:
+            raise HTTPException(status_code=503, detail="Playback authorization is unavailable.")
+        claims = {key: principal.claims[key] for key in (
+            "role", "childId", "credentialVersion", "familyId", "familyIds", "email_verified"
+        ) if key in principal.claims}
+        value = {"uid": principal.uid, "email": principal.email, "claims": claims,
+                 "contentGeneration": content_generation, "generation": object_generation,
+                 "videoId": video_id}
+        context = base64.urlsafe_b64encode(json.dumps(value, separators=(",", ":")).encode()).decode().rstrip("=")
+    payload = _local_signature_payload(family_id, filename, expires, context)
     signature = hmac.new(MEDIA_SIGNING_SECRET, payload, hashlib.sha256).hexdigest()
-    return f"{base_url}{path}?expires={expires}&token={signature}", expires_at.isoformat()
+    query = f"expires={expires}&token={signature}"
+    if context:
+        query += f"&context={context}"
+    return f"{base_url}{path}?{query}", expires_at.isoformat()
 
 
-def _valid_media_signature(family_id: str, filename: str, expires: str, token: str) -> bool:
-    if not MEDIA_SIGNING_SECRET or not expires.isdigit():
+def _local_signature_payload(family_id: str, filename: str, expires: int, context: str) -> bytes:
+    suffix = f":v2:{context}" if context else ""
+    return f"{family_id}/{filename}:{expires}{suffix}".encode("utf-8")
+
+
+def _valid_media_signature(family_id: str, filename: str, expires: str, token: str, context: str = "") -> bool:
+    if not MEDIA_SIGNING_SECRET or not expires.isascii() or not expires.isdigit() or len(expires) > 12 or len(context) > 4096:
         return False
     expiry = int(expires)
     if expiry < int(time.time()) or expiry > int(time.time()) + LOCAL_URL_TTL_SECONDS + 60:
         return False
-    payload = f"{family_id}/{filename}:{expiry}".encode("utf-8")
+    if STORAGE_BACKEND == "local" and not context:
+        return False
+    payload = _local_signature_payload(family_id, filename, expiry, context)
     expected = hmac.new(MEDIA_SIGNING_SECRET, payload, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, token)
+
+
+def _decode_local_context(context: str) -> tuple[Principal, dict[str, Any]]:
+    try:
+        data = json.loads(base64.urlsafe_b64decode(context + "=" * (-len(context) % 4)))
+        if not isinstance(data, dict) or not isinstance(data.get("claims"), dict):
+            raise ValueError("Invalid context")
+        if not isinstance(data.get("uid"), str) or not 1 <= len(data["uid"]) <= 128:
+            raise ValueError("Invalid principal")
+        if data.get("email") is not None and not isinstance(data["email"], str):
+            raise ValueError("Invalid email")
+        if type(data.get("contentGeneration")) is not int or data["contentGeneration"] < 0:
+            raise ValueError("Invalid content generation")
+        if not re.fullmatch(r"[a-f0-9]{32}", str(data.get("generation", ""))):
+            raise ValueError("Invalid object generation")
+        if not isinstance(data.get("videoId"), str):
+            raise ValueError("Invalid video")
+        return Principal(uid=data["uid"], email=data.get("email"), claims=data["claims"]), data
+    except (ValueError, TypeError, KeyError) as error:
+        raise HTTPException(status_code=401, detail="Invalid playback authorization.") from error
+
+
+def _read_local_media(family_id: str, filename: str, content_generation=None):
+    try:
+        record = local_media.read_media(MEDIA_DIR, family_id, filename, content_generation)
+    except local_media.LocalMediaError as error:
+        raise HTTPException(status_code=404, detail="Media file not found.") from error
+    if record is None:
+        raise HTTPException(status_code=404, detail="Media file not found.")
+    return record
 
 
 @app.get("/api/haevn/health")
@@ -1452,13 +1564,26 @@ async def health_check(response: Response) -> dict[str, Any]:
     """Lightweight readiness information without exposing local paths or secrets."""
     executable = shutil.which("yt-dlp")
     ffmpeg_executable = shutil.which("ffmpeg")
+    local_ready = (
+        STORAGE_BACKEND == "local" and MEDIA_DIR.is_dir()
+        and os.access(MEDIA_DIR, os.W_OK) and len(MEDIA_SIGNING_SECRET) >= 32
+        and (os.name == "nt" or bool(shutil.which("prlimit")))
+        and LOCAL_FAMILY_BYTES >= MAX_FILE_BYTES + 4096
+        and LOCAL_TOTAL_BYTES >= 4 * MAX_FILE_BYTES + 1024 * 1024
+    )
+    if local_ready:
+        try:
+            local_media.safe_path(MEDIA_DIR, "health", "health.mp4")
+        except local_media.LocalMediaError:
+            local_ready = False
     ready = bool(executable and ffmpeg_executable) and (
         not AUTH_REQUIRED
         or (
             firebase_admin is not None
             and firebase_firestore is not None
-            and cloud_storage is not None
-            and bool(STORAGE_BUCKET)
+            and (local_ready if STORAGE_BACKEND == "local" else (
+                cloud_storage is not None and bool(STORAGE_BUCKET)
+            ))
             and (not REQUIRE_APP_CHECK or firebase_app_check is not None)
         )
     )
@@ -1477,6 +1602,8 @@ async def health_check(response: Response) -> dict[str, Any]:
         "firebaseAdminAvailable": firebase_admin is not None,
         "firebaseFirestoreAvailable": firebase_firestore is not None,
         "cloudStorageConfigured": bool(STORAGE_BUCKET),
+        "storageBackend": STORAGE_BACKEND,
+        "localStorageConfigured": local_ready,
     }
 
 
@@ -1526,6 +1653,10 @@ async def download_clean_video(
     await consume_media_quota(principal, family_id, "download")
     metadata = await _extract_ytdlp_info(clean_url)
     safe_id = get_safe_id(clean_url)
+    if STORAGE_BACKEND == "local":
+        return await _download_durable_local(
+            request, principal, clean_url, family_id, content_generation, metadata, safe_id
+        )
     filename = normalize_filename(f"{safe_id}.mp4")
     output_path = MEDIA_DIR / family_id / filename
     lock_key = f"{family_id}/{filename}"
@@ -1666,6 +1797,67 @@ async def download_clean_video(
     }
 
 
+async def _download_durable_local(
+    request: Request, principal: Principal, clean_url: str, family_id: str,
+    content_generation: int, metadata: dict[str, Any], safe_id: str,
+) -> dict[str, Any]:
+    if AUTH_REQUIRED and len(MEDIA_SIGNING_SECRET) < 32:
+        raise HTTPException(status_code=503, detail="Local media signing is not configured.")
+    filename = normalize_filename(f"{safe_id[:72]}_g{content_generation}_{uuid.uuid4().hex}.mp4")
+    published = None
+    await _acquire_job_slot()
+    try:
+        with local_media.reserve_job(
+            MEDIA_DIR, family_id, MAX_FILE_BYTES, LOCAL_TOTAL_BYTES,
+            LOCAL_FAMILY_BYTES, LOCAL_FREE_FLOOR_BYTES,
+        ):
+            # The scratch directory is on the persistent volume so publishing
+            # requires neither a second full-size copy nor a cross-device move.
+            with tempfile.TemporaryDirectory(prefix="publish-", dir=MEDIA_DIR / ".tmp") as temporary:
+                staged = Path(temporary) / filename
+                await validate_family_content_state(principal, family_id, content_generation, reauthorize=True)
+                await _download_to_path(clean_url, staged, int(metadata.get("duration") or 0))
+                await validate_family_content_state(principal, family_id, content_generation, reauthorize=True)
+                published = local_media.publish(
+                    MEDIA_DIR, family_id, filename, staged, content_generation, MAX_FILE_BYTES
+                )
+                # If a reset happened while publishing, remove this exact unique
+                # file; cleanup can never target a newer generation's filename.
+                await validate_family_content_state(principal, family_id, content_generation, reauthorize=True)
+                media_url, expires = _signed_local_url(
+                    request, family_id, filename, principal=principal,
+                    content_generation=content_generation, object_generation=published["generation"],
+                )
+                return {
+                    "success": True, "videoId": metadata.get("id") or safe_id,
+                    "filename": filename, "videoUrl": media_url, "localVideoUrl": media_url,
+                    "storage": "local", "mediaReference": make_media_reference(family_id, filename),
+                    "videoUrlExpiresAt": expires, "familyId": family_id,
+                    "fileSize": published["size"], "duration": int(metadata.get("duration") or 0),
+                    "cached": False, "contentGeneration": content_generation,
+                }
+    except BaseException as error:
+        if published is not None:
+            try:
+                local_media.delete_generation(MEDIA_DIR, family_id, filename, published["generation"])
+            except (OSError, local_media.LocalMediaError):
+                LOGGER.exception("Could not remove an abandoned local media generation")
+        if isinstance(error, local_media.LocalMediaFull):
+            raise HTTPException(status_code=507, detail=str(error)) from error
+        if isinstance(error, local_media.LocalMediaBusy):
+            raise HTTPException(status_code=429, detail="A media job is already running. Try again shortly.", headers={"Retry-After": "20"}) from error
+        if isinstance(error, local_media.LocalMediaError):
+            raise HTTPException(status_code=503, detail="Durable local media storage is unavailable.") from error
+        if isinstance(error, OSError):
+            raise HTTPException(
+                status_code=507 if error.errno == errno.ENOSPC else 503,
+                detail="Durable local media storage is unavailable.",
+            ) from error
+        raise
+    finally:
+        _JOB_SEMAPHORE.release()
+
+
 @app.post("/api/haevn/media-url")
 async def refresh_media_url(
     request_body: MediaUrlRequest,
@@ -1702,7 +1894,16 @@ async def refresh_media_url(
                 detail="Video authorization is temporarily unavailable.",
             ) from error
 
-    if STORAGE_BUCKET:
+    if STORAGE_BACKEND == "local":
+        file_path, local_metadata = _read_local_media(family_id, filename, content_generation)
+        media_url, media_url_expires_at = _signed_local_url(
+            request, family_id, filename, principal=principal,
+            content_generation=content_generation, object_generation=local_metadata["generation"],
+            video_id=request_body.video_id,
+        )
+        file_size = local_metadata["size"]
+        storage_kind = "local"
+    elif STORAGE_BUCKET:
         try:
             cloud_media = await asyncio.to_thread(
                 _existing_cloud_media_sync,
@@ -1748,11 +1949,45 @@ async def refresh_media_url(
 
 @app.get("/media/{family_id}/{filename}")
 async def serve_media(family_id: str, filename: str, request: Request):
-    """Stream local-development media using Bearer auth or a short-lived URL token."""
+    """Reauthorize every durable local playback/range request before streaming."""
     family_id = normalize_family_id(family_id)
     filename = normalize_filename(filename)
 
-    if AUTH_REQUIRED:
+    if STORAGE_BACKEND == "local":
+        file_path, local_metadata = _read_local_media(family_id, filename)
+        if AUTH_REQUIRED:
+            context = request.query_params.get("context", "")
+            if _valid_media_signature(
+                family_id, filename, request.query_params.get("expires", ""),
+                request.query_params.get("token", ""), context,
+            ):
+                principal, playback = _decode_local_context(context)
+                if (playback["generation"] != local_metadata["generation"] or
+                    playback["contentGeneration"] != local_metadata["contentGeneration"]):
+                    raise HTTPException(status_code=409, detail="This playback link is no longer current.")
+                video_id = playback["videoId"]
+            else:
+                principal = await require_principal(request)
+                video_id = request.query_params.get("video_id", "")
+            await validate_family_content_state(
+                principal, family_id, local_metadata["contentGeneration"], reauthorize=True
+            )
+            if principal.claims.get("role") == "child" and not video_id:
+                raise HTTPException(status_code=403, detail="A saved video is required for child playback.")
+            if video_id:
+                try:
+                    await asyncio.to_thread(
+                        _authorize_video_access_sync, principal, family_id, video_id,
+                        make_media_reference(family_id, filename),
+                    )
+                except FileNotFoundError as error:
+                    raise HTTPException(status_code=404, detail="Saved video not found.") from error
+                except PermissionError as error:
+                    raise HTTPException(status_code=403, detail="This video is not assigned to the active profile.") from error
+                except Exception as error:
+                    LOGGER.exception("Could not authorize durable local playback")
+                    raise HTTPException(status_code=503, detail="Video authorization is temporarily unavailable.") from error
+    elif AUTH_REQUIRED:
         expires = request.query_params.get("expires", "")
         token = request.query_params.get("token", "")
         if not _valid_media_signature(family_id, filename, expires, token):
@@ -1787,8 +2022,9 @@ async def serve_media(family_id: str, filename: str, request: Request):
                         detail="Video authorization is temporarily unavailable.",
                     ) from error
 
-    file_path = MEDIA_DIR / family_id / filename
-    if not file_path.is_file() or MEDIA_DIR not in file_path.parents:
+    if STORAGE_BACKEND != "local":
+        file_path = MEDIA_DIR / family_id / filename
+    if not file_path.is_file() or MEDIA_DIR not in file_path.resolve().parents:
         raise HTTPException(status_code=404, detail="Media file not found.")
     file_size = file_path.stat().st_size
     range_header = request.headers.get("range")
@@ -1842,7 +2078,7 @@ async def serve_media(family_id: str, filename: str, request: Request):
                 "Content-Range": f"bytes {start}-{end}/{file_size}",
                 "Accept-Ranges": "bytes",
                 "Content-Length": str(content_length),
-                "Cache-Control": "private, max-age=3600",
+                "Cache-Control": "private, no-store" if STORAGE_BACKEND == "local" else "private, max-age=3600",
             },
         )
 
@@ -1851,7 +2087,7 @@ async def serve_media(family_id: str, filename: str, request: Request):
         media_type="video/mp4",
         headers={
             "Accept-Ranges": "bytes",
-            "Cache-Control": "private, max-age=3600",
+            "Cache-Control": "private, no-store" if STORAGE_BACKEND == "local" else "private, max-age=3600",
         },
     )
 
@@ -1864,4 +2100,7 @@ if __name__ == "__main__":
         host=os.getenv("HOST", "127.0.0.1"),
         port=_env_int("PORT", 9123),
         proxy_headers=True,
+        # Playback query strings contain bearer signatures and limited identity
+        # context. The reverse proxy may log paths without query strings.
+        access_log=False,
     )

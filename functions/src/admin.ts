@@ -7,6 +7,7 @@ import { getStorage } from 'firebase-admin/storage';
 
 if (getApps().length === 0) {
   initializeApp({
+    projectId: process.env.GOOGLE_CLOUD_PROJECT || process.env.GCLOUD_PROJECT,
     storageBucket: process.env.FIREBASE_STORAGE_BUCKET,
   });
 }

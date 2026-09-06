@@ -16,22 +16,28 @@ export class ApiError extends Error {
 }
 
 const normalizeBaseUrl = (value?: string): string => (value || '').trim().replace(/\/$/, '');
+const PRODUCTION_API_BASE_URL = 'https://haevn-api.srv1306301.hstgr.cloud';
 
 export const getConfiguredApiBaseUrl = (): string => {
   const configured = normalizeBaseUrl(import.meta.env.VITE_API_BASE_URL);
-  if (!Capacitor.isNativePlatform()) return configured;
-  return normalizeBaseUrl(import.meta.env.VITE_NATIVE_API_BASE_URL) || configured || 'https://gotohaevn.com';
+  if (Capacitor.isNativePlatform()) {
+    return normalizeBaseUrl(import.meta.env.VITE_NATIVE_API_BASE_URL) || configured || PRODUCTION_API_BASE_URL;
+  }
+  return configured || (import.meta.env.DEV ? '' : PRODUCTION_API_BASE_URL);
 };
 
 export const getConfiguredMediaApiBaseUrl = (): string => {
+  const sharedMediaUrl = normalizeBaseUrl(import.meta.env.VITE_MEDIA_API_URL);
   const configured = Capacitor.isNativePlatform()
-    ? normalizeBaseUrl(import.meta.env.VITE_NATIVE_MEDIA_API_URL || import.meta.env.VITE_MEDIA_API_URL)
-    : normalizeBaseUrl(import.meta.env.VITE_MEDIA_API_URL);
+    ? normalizeBaseUrl(import.meta.env.VITE_NATIVE_MEDIA_API_URL) || sharedMediaUrl
+    : sharedMediaUrl;
   if (configured) return configured;
 
-  // Production uses same-origin hosting rewrites. Local development keeps the
-  // existing FastAPI port as a convenience without leaking it into builds.
-  return import.meta.env.DEV ? 'http://localhost:9123' : getConfiguredApiBaseUrl();
+  // Static Hosting and the Hostinger backend have separate origins. Native apps
+  // also use the public backend; only browser development uses local FastAPI.
+  return import.meta.env.DEV && !Capacitor.isNativePlatform()
+    ? 'http://localhost:9123'
+    : getConfiguredApiBaseUrl();
 };
 
 export const resolveApiUrl = (path: string, baseUrl = getConfiguredApiBaseUrl()): string => {

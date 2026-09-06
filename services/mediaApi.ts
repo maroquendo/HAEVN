@@ -105,14 +105,13 @@ export const downloadCleanMedia = async (
         url,
         ...(familyId ? { family_id: familyId } : {}),
         contentGeneration,
-        upload_to_firebase: true,
       }),
     },
     {
       auth: true,
       baseUrl: getConfiguredMediaApiBaseUrl(),
       // Processing includes download, SponsorBlock, H.264 normalization, and
-      // cloud upload. Keep this slightly above the documented Cloud Run limit.
+      // durable storage. Allow the backend's bounded processing window to finish.
       timeoutMs: 26 * 60 * 1_000,
     }
   );

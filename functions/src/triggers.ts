@@ -1,5 +1,6 @@
 import { onDocumentCreated, onDocumentDeleted, onDocumentUpdated } from 'firebase-functions/v2/firestore';
-import { adminDb, adminStorage } from './admin';
+import { adminDb } from './admin';
+import { familyMediaObject } from './mediaStorage';
 import {
   contentDocumentMatchesCurrentFamilyGeneration,
   contentGenerationValuesMatch,
@@ -9,7 +10,7 @@ import { sendFamilyNotification } from './notifications';
 type TriggerDocument = Record<string, unknown>;
 type NotificationSender = typeof sendFamilyNotification;
 
-const contentEventIsCurrent = async (
+export const contentEventIsCurrent = async (
   familyId: string,
   content: TriggerDocument
 ): Promise<boolean> => {
@@ -190,12 +191,7 @@ const mediaReferenceFromVideo = (video: Record<string, unknown>): string | undef
   }
 };
 
-export const cleanupDeletedVideo = onDocumentDeleted(
-  { document: 'families/{familyId}/videos/{videoId}', region: 'us-central1', retry: true },
-  async event => {
-    const familyId = String(event.params.familyId);
-    const videoId = String(event.params.videoId);
-    const deletedVideo = (event.data?.data() || {}) as Record<string, unknown>;
+export const runDeletedVideoCleanup = async (familyId: string, videoId: string, deletedVideo: Record<string, unknown>): Promise<void> => {
     if (!await contentEventIsCurrent(familyId, deletedVideo)) return;
 
     // A delayed delete event must not remove notes attached to a subsequently
@@ -242,19 +238,19 @@ export const cleanupDeletedVideo = onDocumentDeleted(
       .get();
     if (!remaining.empty) return;
 
-    const file = adminStorage.bucket().file(`families/${familyId}/media/${match[2]}`);
+    const file = familyMediaObject(familyId, match[2]);
     try {
-      const [metadata] = await file.getMetadata();
-      const marker = metadata.metadata?.contentGeneration;
-      const generation = marker === undefined ? 0
-        : typeof marker === 'string' && /^\d+$/.test(marker) ? Number(marker) : null;
-      if (generation === null || !contentGenerationValuesMatch(generation, deletedVideo.contentGeneration)) return;
-      const objectGeneration = Number(metadata.generation);
-      if (!Number.isSafeInteger(objectGeneration) || objectGeneration < 1) return;
-      // A reset/upload that replaces the object after metadata was read wins.
-      await file.delete({ ignoreNotFound: true, ifGenerationMatch: objectGeneration });
+      const metadata = await file.metadata();
+      if (metadata.contentGeneration === null || !contentGenerationValuesMatch(metadata.contentGeneration, deletedVideo.contentGeneration)) return;
+      await file.delete(metadata.generation);
     } catch (error) {
-      if (![404, 412].includes(Number((error as { code?: unknown }).code))) throw error;
+      if ((error as { code?: unknown }).code !== 'ENOENT' && ![404, 412].includes(Number((error as { code?: unknown }).code))) throw error;
     }
+};
+
+export const cleanupDeletedVideo = onDocumentDeleted(
+  { document: 'families/{familyId}/videos/{videoId}', region: 'us-central1', retry: true },
+  async event => {
+    await runDeletedVideoCleanup(String(event.params.familyId), String(event.params.videoId), event.data?.data() || {});
   }
 );

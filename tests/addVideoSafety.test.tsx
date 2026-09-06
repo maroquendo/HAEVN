@@ -100,6 +100,18 @@ describe('video sharing permissions, metadata races, and repeat submissions', ()
         expect(callbacks.onAddVideo.mock.calls[0][0].recipients.map(child => child.id)).toEqual([avery.id]);
     });
 
+    it('shares only the stable media reference without persisting the preparing parent playback URL', async () => {
+        const callbacks = props();
+        render(<AddVideoForm {...callbacks} />);
+        fillDraft();
+        await act(async () => { fireEvent.submit(shareForm()); });
+        expect(callbacks.onAddVideo).toHaveBeenCalledOnce();
+        const savedVideo = callbacks.onAddVideo.mock.calls[0][0];
+        expect(savedVideo).toMatchObject({ mediaReference: 'family/lesson.mp4', playbackMode: 'local' });
+        expect(savedVideo).not.toHaveProperty('localVideoUrl');
+        expect(savedVideo).not.toHaveProperty('mediaUrlExpiresAt');
+    });
+
     it('removes a selected child if their access is revoked while the form is open', async () => {
         const callbacks = props();
         const { rerender } = render(<AddVideoForm {...callbacks} ownerId="owner" sharingRules={{ [parent.id]: [avery.id] }} />);

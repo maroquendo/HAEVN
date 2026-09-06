@@ -89,6 +89,16 @@ const loadNextCandidates = async (): Promise<{ candidates: RefreshCandidate[]; n
   return { candidates, nextCursor };
 };
 
+export const runScheduledSubscriptionRefresh = async (): Promise<void> => {
+  const { candidates, nextCursor } = await loadNextCandidates();
+  const outcome = await runAutomaticRefreshCandidates(candidates);
+  await adminDb.doc(STATE_PATH).set({
+    cursorPath: nextCursor,
+    lastRunAt: new Date().toISOString(),
+    ...outcome,
+  }, { merge: true });
+};
+
 export const refreshDueSubscriptions = onSchedule({
   schedule: 'every 60 minutes',
   region: 'us-central1',
@@ -98,11 +108,5 @@ export const refreshDueSubscriptions = onSchedule({
   maxInstances: 1,
   retryCount: 1,
 }, async () => {
-  const { candidates, nextCursor } = await loadNextCandidates();
-  const outcome = await runAutomaticRefreshCandidates(candidates);
-  await adminDb.doc(STATE_PATH).set({
-    cursorPath: nextCursor,
-    lastRunAt: new Date().toISOString(),
-    ...outcome,
-  }, { merge: true });
+  await runScheduledSubscriptionRefresh();
 });

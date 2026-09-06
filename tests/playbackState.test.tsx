@@ -135,6 +135,7 @@ const playerProps = (video: Video, overrides: Record<string, unknown> = {}) => (
 describe('per-child playback and visibility', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(refreshCleanMediaUrl).mockReset();
     vi.mocked(getCachedVideoUrl).mockResolvedValue(null);
     vi.mocked(getVideoChatResponse).mockResolvedValue('answer');
     URL.revokeObjectURL = vi.fn();
@@ -379,6 +380,37 @@ describe('per-child playback and visibility', () => {
     expect(youtubePlayer).not.toHaveBeenCalled();
     expect(document.querySelector('iframe')).toBeNull();
     delete window.YT;
+  });
+
+  it.each([childA, parent])('authorizes a fresh stream for $role instead of using the saved parent capability', async currentUser => {
+    const savedUrl = 'https://haevn-api.srv1306301.hstgr.cloud/media/family/lesson.mp4?token=parent-preview';
+    const authorizedUrl = `https://haevn-api.srv1306301.hstgr.cloud/media/family/lesson.mp4?token=${currentUser.id}`;
+    vi.mocked(refreshCleanMediaUrl).mockResolvedValue({
+      success: true, mediaReference: 'family/lesson.mp4', videoUrl: authorizedUrl,
+      videoUrlExpiresAt: new Date(Date.now() + 3_600_000).toISOString(), storage: 'local', fileSize: 100,
+    });
+    render(<VideoPlayerView {...playerProps(makeVideo({
+      localVideoUrl: savedUrl, mediaReference: 'family/lesson.mp4',
+      mediaUrlExpiresAt: new Date(Date.now() + 3_600_000).toISOString(), contentGeneration: 3,
+    }), { currentUser })} />);
+    expect(document.querySelector('video')?.getAttribute('src')).not.toBe(savedUrl);
+    await act(async () => {});
+    expect(refreshCleanMediaUrl).toHaveBeenCalledWith('family/lesson.mp4', 'share-1', 3);
+    expect(screen.getByLabelText('Clean Video Player').getAttribute('src')).toBe(authorizedUrl);
+  });
+
+  it('never falls back to a fresh saved parent URL when the viewer is denied access', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.mocked(refreshCleanMediaUrl).mockRejectedValue(new Error('Not a recipient'));
+    render(<VideoPlayerView {...playerProps(makeVideo({
+      localVideoUrl: 'https://haevn-api.srv1306301.hstgr.cloud/media/family/lesson.mp4?token=parent-preview',
+      mediaReference: 'family/lesson.mp4', mediaUrlExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    }))} />);
+    await act(async () => {});
+    expect(refreshCleanMediaUrl).toHaveBeenCalledOnce();
+    expect(screen.getByText('The clean family stream could not be authorized on this device.')).toBeDefined();
+    expect(document.querySelector('video')).toBeNull();
+    expect(document.querySelector('iframe')).toBeNull();
   });
 
   it('evicts a broken cached blob and switches to the available clean stream', async () => {
