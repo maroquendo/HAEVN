@@ -1,4 +1,25 @@
 import { expect, test, type Page } from '@playwright/test';
+import type { MediaDownloadResponse, MediaUrlResponse } from '../../services/mediaApi';
+
+const mediaFixture = {
+  success: true,
+  mediaReference: 'fixture-family/fixture-video.mp4',
+  videoUrl: '/fixture-video.mp4',
+  videoUrlExpiresAt: '2099-01-01T00:00:00Z',
+  storage: 'local',
+  fileSize: 1024,
+  contentGeneration: 0,
+} satisfies MediaUrlResponse;
+
+const downloadFixture = {
+  ...mediaFixture,
+  videoId: 'dQw4w9WgXcQ',
+  filename: 'fixture-video.mp4',
+  localVideoUrl: '/fixture-video.mp4',
+  familyId: 'fixture-family',
+  duration: 4,
+  cached: false,
+} satisfies MediaDownloadResponse;
 
 test.beforeEach(async ({ page }) => {
   // No fixture may send requests to a live Firebase project or paid provider.
@@ -6,8 +27,10 @@ test.beforeEach(async ({ page }) => {
     const url = new URL(route.request().url());
     if (!['127.0.0.1', 'localhost'].includes(url.hostname)) return route.abort();
     if (!url.pathname.startsWith('/api/')) return route.continue();
-    const response = url.pathname.includes('/download') || url.pathname.includes('/media-url')
-      ? { success: true, videoUrl: '/fixture-video.mp4', localVideoUrl: '/fixture-video.mp4', contentGeneration: 0 }
+    const response = url.pathname === '/api/haevn/download'
+      ? downloadFixture
+      : url.pathname === '/api/haevn/media-url'
+        ? mediaFixture
       : url.pathname.includes('/extract')
         ? { success: true, videoId: 'dQw4w9WgXcQ', title: 'A New Planet Lesson', description: 'A lesson about planets.', duration: 4, thumbnailUrl: '/apple-touch-icon.png' }
         : { summary: 'A lesson about planets.', description: 'A lesson about planets.', answer: 'Planets orbit the Sun.', recommendations: [] };
@@ -69,6 +92,13 @@ test('parent can navigate every view and share only to selected children', async
   await page.getByTitle('Generate AI summary and share video').click();
   await expect(page.getByRole('heading', { name: 'Share a New Video' })).toBeHidden();
   await expect(page.getByText('A New Planet Lesson', { exact: true })).toBeVisible();
+  const playbackAuthorization = page.waitForRequest(request => new URL(request.url()).pathname === '/api/haevn/media-url');
+  await page.getByText('A New Planet Lesson', { exact: true }).click();
+  expect((await playbackAuthorization).postDataJSON()).toMatchObject({
+    media_reference: mediaFixture.mediaReference,
+    contentGeneration: 0,
+  });
+  await expect(page.getByLabel('Clean Video Player')).toBeVisible();
   expect(errors).toEqual([]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
 });
@@ -97,7 +127,15 @@ test('child sees assigned videos and no family comments or administrative contro
   await expect(page.getByText('Robin Only Lesson', { exact: true })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Add Video', exact: true })).toHaveCount(0);
   await expect(page.getByRole('navigation').getByRole('button', { name: 'Family', exact: true })).toHaveCount(0);
+  const playbackAuthorization = page.waitForRequest(request => new URL(request.url()).pathname === '/api/haevn/media-url');
   await page.getByText('Our Science Lesson', { exact: true }).click();
+  const request = await playbackAuthorization;
+  expect(request.postDataJSON()).toEqual({
+    media_reference: mediaFixture.mediaReference,
+    video_id: 'share-lesson',
+    contentGeneration: 0,
+  });
+  expect(request.headers().authorization).toBe('Bearer fixture-token');
   await expect(page.getByLabel('Clean Video Player')).toBeVisible();
   await expect(page.getByRole('button', { name: /^(Play|Pause)$/ })).toBeVisible();
   expect(await page.getByLabel('Clean Video Player').evaluate((video: HTMLVideoElement) => video.playsInline)).toBe(true);

@@ -2,9 +2,11 @@
 
 This is the active deployment runbook as of September 6, 2026. HAEVN uses the
 existing Hostinger VPS for the API and private video processing, with free-plan
-Firebase Hosting, Authentication, and Firestore. The website release result must
-be recorded after the hosted assets and application flows are verified; this
-runbook does not establish that the updated website is live.
+Firebase Hosting, Authentication, and Firestore. The updated website is live at
+`https://www.gotohaevn.com` and the Firebase default hostname. The apex
+`https://gotohaevn.com` still has an unresolved Firebase certificate: DNS was
+corrected, but Firebase continues to report stale conflict/expired-certificate
+state. Do not bypass certificate validation or call the apex repaired yet.
 
 Backend HTTPS readiness was verified on September 6: Node `/api/ready` returned
 `{"ok":true,"service":"haevn-api"}`, and media health confirmed authenticated
@@ -40,8 +42,12 @@ Storage, Cloud Scheduler, and managed Firestore TTL are not part of this release
 The existing VPS subscription, domain renewal, and Firebase free quotas still
 apply; reuse does not make the server or unlimited storage free.
 
-Firebase Hosting serves the static bundle only. Its SPA rewrite excludes `/api`
-and `/media`, including their subpaths, which return 404 on the website origin.
+Firebase Hosting serves the static bundle only. Its only app rewrite is the exact
+root `/`; invitations, notification views, and shares use root query parameters.
+`/api` and `/media`, including their subpaths, return 404 on the website origin.
+The homepage and service worker use `no-cache, no-store, must-revalidate`; hashed
+assets remain immutable. A negative wildcard that worked in the local emulator
+did not exclude routes on actual Hosting, so do not restore that configuration.
 The client's direct backend requests retain Firebase authorization headers, and
 the Hosting CSP permits the Hostinger origin. API and media responses remain
 excluded from the service worker's static cache.
@@ -94,6 +100,10 @@ The VPS uses the dedicated service account
 `roles/datastore.user`, `roles/firebaseauth.admin`, `roles/firebasecloudmessaging.admin`,
 and `roles/serviceusage.serviceUsageConsumer`. Its private credential file is the
 read-only host mount above; it is separate from GitHub's keyless deploy identity.
+`FIREBASE_ADMIN_KEY_FILE` points to that mount in the Node service so Firebase
+custom child tokens are signed locally. The keyless cloud fallback remains
+available when this setting is absent. A temporary self-scoped IAM signing role
+used during diagnosis was removed after local signing was verified.
 
 `runtime.env.example` documents names and non-secret defaults. The actual runtime
 file and Firebase credential JSON stay outside source and image layers.
@@ -178,9 +188,13 @@ a unique identifier, record its source commit and resulting Docker image IDs,
 and do not rebuild or overwrite a tag already used for a release. Docker tags
 are mutable by default; this retention policy is what makes rollback reproducible.
 
-The initial release identifier is `20260906-hostinger-01`. Use its explicit
-directory `/opt/haevn/releases/20260906-hostinger-01`; do not assume a `current`
-symlink has been promoted until the application smoke check has succeeded.
+The verified backend release is `20260906-hostinger-04` at
+`/opt/haevn/releases/20260906-hostinger-04`. `/opt/haevn/current` points there.
+The API image is `sha256:4eaf27174d31670b658b3666d37ef8099ed0722d29ffb799709cca782db298c0`;
+the media image is `sha256:17a35dab5de631da306306aba8c3b77f2200685455d2c392d8e2fbcf9d87a0e1`.
+The earlier `01` and `02` candidates lacked working child-token signing and are
+not suitable rollback targets. Keep secrets and persistent data independent of
+all release directories.
 
 Build and validate a candidate without touching the existing shared directories.
 Use its own Compose file and `HAEVN_RELEASE` when starting the `haevn` project.
@@ -237,3 +251,29 @@ September 6: it was configured locally and was not present in the bundle. Repeat
 that check after changes that could expose server credentials. Provider setup and
 real email, push, App Check, and AI behavior need their own verification; a static
 website deployment does not establish them.
+
+## Verified release record — September 6, 2026
+
+- Firebase Hosting version `58afc97e4f832fed`, released at `15:34:28 UTC`.
+- Main application asset: `/assets/index-6KdVGl4m.js`.
+- Both `www.gotohaevn.com` and the Firebase default hostname serve exactly the
+  local release index, service worker, and preserved empty App Links statement
+  array. Root invite/view queries work; website API/media paths return 404.
+- Actual homepage responses have the expected no-store policy. Authenticated
+  requests from the `www` origin pass the backend CORS preflight.
+- The live disposable-family smoke test passed parent bootstrap and PIN,
+  child PIN/custom-token login, child write restrictions, private signed byte
+  ranges, immediate unassignment/suspension denial, generation fencing, and
+  family reset deleting the old media file, sidecar, and saved video.
+- All disposable family/Auth records were cleaned up. No real provider
+  downloads, email, or push messages were sent by the smoke test.
+- All six Firestore composite indexes are ready. The read-only migration gate
+  found no existing families or migration blockers before release.
+- Runtime secrets were backed up to a restricted local deployment directory
+  outside the repository and OneDrive. No automated media/database backup or
+  restore exercise is claimed.
+- Existing Hostinger applications remained running and healthy. Google billing
+  was verified disabled after deployment.
+
+The manual GitHub release workflow also verifies the apex hostname. Its final
+domain checks require the outstanding Firebase certificate issue to be resolved.

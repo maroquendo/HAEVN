@@ -10,17 +10,29 @@ was created in `us-central1` and reports `freeTier: true`; billing remains
 disabled. The GitHub `production` environment, main-only deployment policy, and
 short-lived Workload Identity Federation identity are now configured.
 
-Backend HTTPS readiness was verified: the Node API and authenticated local media
-service returned healthy JSON. The initial backend release is
-`20260906-hostinger-01`. Firestore rules and indexes were submitted, with composite
-indexes still building at this checkpoint; application smoke verification and
-website publication remained pending.
+The updated website is now live at `https://www.gotohaevn.com` and the Firebase
+default hostname. Hosting version `58afc97e4f832fed` was released at September 6,
+15:34:28 UTC, serving `/assets/index-6KdVGl4m.js`. Hosted index/service worker
+bytes match the local build, root query links work, API/media paths return 404,
+and the homepage explicitly prevents stale caching.
+
+The verified backend release is `20260906-hostinger-04`; both services have valid
+HTTPS and healthy readiness responses. All six Firestore indexes are ready.
+A live disposable-family test passed actual parent/child login, private signed
+playback, suspension/unassignment denial, and generation-safe reset/deletion.
+All test data was cleaned up. Source is saved on GitHub main.
+
+The remaining domain issue is the apex `gotohaevn.com` certificate. Authoritative
+and Google public DNS return only the correct A record and verification TXT,
+but Firebase still reports an old DNS check with `HOST_CONFLICT` and
+`CERT_EXPIRED`. HTTPS validation still fails there; use the working `www` URL.
+Namecheap's session expired before adding a proposed API subdomain, so the
+backend uses Hostinger's existing hostname and requires no new Namecheap record.
 
 The frontend and manual static-release workflow target the Hostinger backend.
 The source changes passed 190 frontend tests, TypeScript, and production build;
 29 affected tests and the build were rerun after selecting the final backend
-hostname. Publication and live application verification are tracked separately:
-**this update does not claim that the new website is live**.
+hostname. Publication and live application verification are now recorded above.
 
 The findings and recovery order below are the September 5 investigation record.
 They describe the old release and the then-unprovisioned Google Cloud design;

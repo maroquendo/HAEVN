@@ -11,7 +11,7 @@ const lesson: Video = {
   id: 'share-lesson', sourceVideoId: 'dQw4w9WgXcQ', title: 'Our Science Lesson', url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
   summary: 'Explore planets together.', sender: parent, senderId: parent.id, recipients: [child], recipientIds: [child.id],
   status: 'unseen', watchDuration: 0, totalDuration: 10, platform: 'youtube', playbackMode: 'local',
-  localVideoUrl: '/fixture-video.mp4', contentGeneration: 0,
+  mediaReference: 'fixture-family/fixture-video.mp4', contentGeneration: 0,
   comments: [{ id: 'note-one', author: parent, text: 'Private adult note', timestamp: '10:00' }],
   reactions: { [ReactionType.LOVE]: 0, [ReactionType.DISLIKE]: 0 },
 };

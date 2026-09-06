@@ -254,13 +254,24 @@ jobs:
           const fs = require('node:fs');
           const get = path => fetch(`https://gotohaevn.com${path}`, { redirect: 'error', signal: AbortSignal.timeout(20_000) });
           (async () => {
-            for (const [path, file] of [['/', 'dist/index.html'], ['/sw.js', 'dist/sw.js']]) {
+            // HAEVN's invitations, notifications, and PWA share target use root
+            // query parameters. It has no pathname router or wildcard fallback.
+            for (const [path, file] of [
+              ['/', 'dist/index.html'],
+              ['/?invite_token=hosting-route-check', 'dist/index.html'],
+              ['/?view=wishlist', 'dist/index.html'],
+              ['/sw.js', 'dist/sw.js'],
+            ]) {
               const response = await get(path);
               if (response.status !== 200 || await response.text() !== fs.readFileSync(file, 'utf8')) {
                 throw new Error(`${path} does not match the website build from this release.`);
               }
+              const cacheDirectives = (response.headers.get('cache-control') || '').split(',').map(value => value.trim().toLowerCase());
+              if (file === 'dist/index.html' && !['no-cache', 'no-store', 'must-revalidate'].every(value => cacheDirectives.includes(value))) {
+                throw new Error(`${path} must not retain a stale website entry document in browser or intermediary caches.`);
+              }
             }
-            for (const path of ['/api/health', '/api/haevn/health', '/media/missing.mp4']) {
+            for (const path of ['/api', '/api/health', '/api/haevn/health', '/media', '/media/missing.mp4']) {
               const response = await get(path);
               if (response.status !== 404) throw new Error(`${path} must not serve the SPA or an old cloud backend.`);
             }
