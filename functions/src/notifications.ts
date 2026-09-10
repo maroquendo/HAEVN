@@ -12,6 +12,9 @@ export const sendFamilyNotification = async (
   notification: { title: string; body: string },
   data: Record<string, string> = {}
 ): Promise<void> => {
+  // Remote push was never configured for this deployment. Local device
+  // notifications remain available without starting a Google client.
+  if (process.env.NOTIFICATION_BACKEND !== 'firebase') return;
   const snapshot = await adminDb.collection(`families/${familyId}/notificationTokens`).get();
   const memberSnapshots = await Promise.all(snapshot.docs.map(doc =>
     adminDb.doc(`families/${familyId}/members/${String(doc.get('memberId') || '')}`).get()

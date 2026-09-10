@@ -1,11 +1,12 @@
 import { opendir } from 'node:fs/promises';
-import { Timestamp } from 'firebase-admin/firestore';
+import { Timestamp } from './postgres';
 import {
   BackgroundStateStore, compactContentData, reconcileContentSnapshot, WATCHED_COLLECTIONS,
   type BackgroundState, type ContentEvent, type ObservedDocument,
 } from './backgroundState';
 import { adminDb } from './admin';
 import { cleanupExpiredInvitationBatch } from './invitationCleanup';
+import { cleanupLocalAuth } from './localAuth';
 import { assertSafeDirectory, localMediaStorage } from './mediaStorage';
 import { sendFamilyNotification } from './notifications';
 import { runScheduledSubscriptionRefresh } from './subscriptionRefreshSchedule';
@@ -40,7 +41,7 @@ export const dispatchContentEvent = async (event: ContentEvent): Promise<void> =
 /** Free-plan replacement for paid TTL cleanup; never remove a renewed quota. */
 const cleanupExpiredRateLimits = async (): Promise<void> => {
   const now = Timestamp.now();
-  for (const collection of ['authRateLimits', 'apiRateLimits']) {
+  for (const collection of ['authRateLimits', 'apiRateLimits', 'mutationReceipts']) {
     await adminDb.runTransaction(async transaction => {
       const expired = await transaction.get(adminDb.collection(collection).where('expiresAt', '<=', now).limit(100));
       expired.docs.forEach(document => transaction.delete(document.ref));
@@ -129,10 +130,9 @@ export const startBackgroundWorker = async (directory: string, documentLimit = 2
         }
       }
       if (Date.now() - (state.lastMaintenanceAt || 0) >= 60 * 60_000) {
-        // Record the hourly attempt before network work so repeated restarts do
-        // not repeatedly consume the same Firestore free quota.
+        // Persist the attempt so restarts do not repeatedly run maintenance.
         await persist({ ...state, lastMaintenanceAt: Date.now() });
-        for (const work of [cleanupExpiredInvitationBatch, runScheduledSubscriptionRefresh, cleanupExpiredRateLimits]) {
+        for (const work of [cleanupExpiredInvitationBatch, runScheduledSubscriptionRefresh, cleanupExpiredRateLimits, cleanupLocalAuth]) {
           try { await work(); } catch (error) { console.error('Hourly background task failed; will retry next hour.', error); }
         }
         try { await persist({ ...state, orphanCursor: await cleanupOrphanedMedia(state.orphanCursor) }); }

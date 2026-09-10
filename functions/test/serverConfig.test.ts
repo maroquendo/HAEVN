@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { validateStandaloneEnvironment } from '../src/serverConfig';
 
 const environment = {
-  GOOGLE_CLOUD_PROJECT: 'haevn-project', CHILD_LOGIN_PEPPER: 'a'.repeat(32), APP_BASE_URL: 'https://gotohaevn.com',
+  DATABASE_URL: 'postgresql://localhost/haevn_test', BETTER_AUTH_SECRET: 'b'.repeat(32), MEDIA_INTERNAL_API_SECRET: 'c'.repeat(32), CHILD_LOGIN_PEPPER: 'a'.repeat(32), APP_BASE_URL: 'https://gotohaevn.com',
   MEDIA_STORAGE_BACKEND: 'local', MEDIA_LOCAL_DIR: path.join(os.tmpdir(), 'media'), BACKGROUND_STATE_DIR: path.join(os.tmpdir(), 'state'),
 };
 describe('standalone environment validation', () => {

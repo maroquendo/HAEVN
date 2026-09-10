@@ -1,6 +1,6 @@
 import { Family, PlaybackProgressUpdate, User, Video } from '../types';
 import { ApiError, apiFetch } from './apiClient';
-import { auth, signInChildWithCustomToken } from './firebase';
+import { auth, isOfflineAuthAllowed, signInChildWithCustomToken } from './firebase';
 
 const newRequestId = (): string => {
   if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
@@ -21,8 +21,39 @@ export interface AuthenticatedSession {
 }
 
 export const getAuthenticatedSession = async (): Promise<AuthenticatedSession | null> => {
-  const response = await apiFetch<{ session: AuthenticatedSession | null }>('/api/session');
-  return response.session;
+  const user = auth.currentUser;
+  if (!user) throw new ApiError('You must be signed in.', 401, 'auth_required');
+  const token = await user.getIdToken();
+  const cacheKey = 'haevn_local_family_session_v1';
+  try {
+    const response = await apiFetch<{ session: AuthenticatedSession | null }>('/api/session');
+    if (auth.currentUser !== user) throw new ApiError('The active account changed.', 401, 'local_session_ended');
+    try {
+      if (response.session) localStorage.setItem(cacheKey, JSON.stringify({ version: 1, uid: user.uid, token, savedAt: Date.now(), session: response.session }));
+      else localStorage.removeItem(cacheKey);
+    } catch { /* Online access still works when browser storage is unavailable. */ }
+    return response.session;
+  } catch (error) {
+    if (auth.currentUser !== user) throw new ApiError('The active account changed.', 401, 'local_session_ended');
+    const retryable = error instanceof ApiError ? error.status >= 500 || error.status === 408
+      : error instanceof TypeError || (error instanceof Error && ['AbortError', 'TimeoutError'].includes(error.name));
+    if (retryable && isOfflineAuthAllowed()) {
+      try {
+        const cached = JSON.parse(localStorage.getItem(cacheKey) || 'null');
+        const session = cached?.session as AuthenticatedSession | undefined;
+        if (cached?.version === 1 && cached.uid === user.uid && cached.token === token
+          && Number.isFinite(cached.savedAt) && cached.savedAt <= Date.now() + 60_000 && Date.now() - cached.savedAt <= 8 * 3600000
+          && session?.familyId && session.family?.id === session.familyId
+          && session.member?.status === 'active' && session.member.suspended !== true && !session.family.deletionPending
+          && session.role === session.member.role && (session.role === 'child' || session.member.id === user.uid)
+          && session.family.members?.some(member => member.id === session.member.id && member.status === 'active' && !member.suspended)) return session;
+      } catch { /* An invalid offline cache grants no access. */ }
+    }
+    if (error instanceof ApiError && [401, 403].includes(error.status)) {
+      try { localStorage.removeItem(cacheKey); } catch { /* Storage unavailable. */ }
+    }
+    throw error;
+  }
 };
 
 export const bootstrapParentFamily = async (displayName?: string): Promise<Family> => {

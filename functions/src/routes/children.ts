@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Router } from 'express';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../postgres';
 import { z } from 'zod';
 import { adminAuth, adminDb } from '../admin';
 import { cleanupChildReferences, removeChildFromSharingRules } from '../childCleanup';

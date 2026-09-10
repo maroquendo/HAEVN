@@ -16,9 +16,9 @@ afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.useRealTimers();
 
 describe('API deployment routing', () => {
   it('uses the Hostinger origin for production API and media requests', () => {
-    expect(getConfiguredApiBaseUrl()).toBe('https://haevn-api.srv1306301.hstgr.cloud');
-    expect(getConfiguredMediaApiBaseUrl()).toBe('https://haevn-api.srv1306301.hstgr.cloud');
-    expect(resolveApiUrl('/api/session')).toBe('https://haevn-api.srv1306301.hstgr.cloud/api/session');
+    expect(getConfiguredApiBaseUrl()).toBe('https://gotohaevn.com');
+    expect(getConfiguredMediaApiBaseUrl()).toBe('https://gotohaevn.com');
+    expect(resolveApiUrl('/api/session')).toBe('https://gotohaevn.com/api/session');
   });
 
   it('sends authentication directly to the configured API without a hosting redirect', async () => {
@@ -26,7 +26,7 @@ describe('API deployment routing', () => {
     vi.stubGlobal('fetch', fetchMock);
     await apiFetch('/api/session');
     const [url, request] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
-    expect(url).toBe('https://haevn-api.srv1306301.hstgr.cloud/api/session');
+    expect(url).toBe('https://gotohaevn.com/api/session');
     expect(new Headers(request.headers).get('Authorization')).toBe('Bearer test-token');
   });
 
@@ -35,8 +35,8 @@ describe('API deployment routing', () => {
     expect(getConfiguredApiBaseUrl()).toBe('');
     expect(getConfiguredMediaApiBaseUrl()).toBe('http://localhost:9123');
     isNativePlatform.mockReturnValue(true);
-    expect(getConfiguredApiBaseUrl()).toBe('https://haevn-api.srv1306301.hstgr.cloud');
-    expect(getConfiguredMediaApiBaseUrl()).toBe('https://haevn-api.srv1306301.hstgr.cloud');
+    expect(getConfiguredApiBaseUrl()).toBe('https://gotohaevn.com');
+    expect(getConfiguredMediaApiBaseUrl()).toBe('https://gotohaevn.com');
   });
 
   it('supports explicit local or cloud service origins', () => {

@@ -16,12 +16,12 @@ RUN apt-get update \
 WORKDIR /app
 COPY requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir --requirement requirements.txt
-COPY server.py local_media.py ./
+COPY server.py local_media.py local_control.py smoke_local.py ./
 
 USER haevn
 EXPOSE 8080
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('PORT', '8080') + '/api/haevn/health', timeout=3)"
+HEALTHCHECK --interval=30s --timeout=12s --start-period=20s --retries=3 \
+    CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('PORT', '8080') + '/api/haevn/health', timeout=10)"
 
 CMD ["python", "server.py"]

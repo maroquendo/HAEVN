@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """HAEVN's authenticated, resource-bounded clean-media service.
 
-The service deliberately keeps media processing out of the browser. In production,
-Firebase ID tokens identify callers and Firebase/Google Cloud Storage holds the
-result. Local filesystem streaming remains available for development.
+The service deliberately keeps media processing out of the browser. Hostinger
+production uses the private Node API for identity, authorization and quotas, and
+durable local storage for media. Firebase remains an explicit rollback backend.
 """
 
 from __future__ import annotations
@@ -37,6 +37,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field, StrictInt
 
 import local_media
+from local_control import LocalControlError, LocalMediaControlClient
 
 try:  # Optional only so pure helper tests can run before dependencies are installed.
     import firebase_admin
@@ -113,6 +114,11 @@ class MediaQuotaPolicy:
 
 
 AUTH_REQUIRED = _env_bool("MEDIA_AUTH_REQUIRED", True)
+AUTH_BACKEND = os.getenv("AUTH_BACKEND", "firebase").strip().lower()
+if AUTH_BACKEND not in {"firebase", "local"}:
+    raise RuntimeError("AUTH_BACKEND must be firebase or local")
+MEDIA_INTERNAL_API_URL = os.getenv("MEDIA_INTERNAL_API_URL", "http://api:8080/internal/media").strip().rstrip("/")
+MEDIA_INTERNAL_API_SECRET = os.getenv("MEDIA_INTERNAL_API_SECRET", "")
 REQUIRE_APP_CHECK = _env_bool("MEDIA_REQUIRE_APP_CHECK", False)
 VERIFY_REVOKED_TOKENS = _env_bool("MEDIA_VERIFY_REVOKED_TOKENS", True)
 STORAGE_BUCKET = (
@@ -454,8 +460,60 @@ def _firebase_app():
         return firebase_admin.initialize_app(options=options or None)
 
 
+def _local_control_client() -> LocalMediaControlClient:
+    if REQUIRE_APP_CHECK:
+        raise RuntimeError("Firebase App Check cannot be required with local authentication")
+    return LocalMediaControlClient(MEDIA_INTERNAL_API_URL, MEDIA_INTERNAL_API_SECRET)
+
+
+def _principal_payload(principal: Principal) -> dict[str, Any]:
+    return {"uid": principal.uid, "email": principal.email, "claims": principal.claims}
+
+
+def _local_control_sync(action: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Translate the narrow private API contract into existing domain failures."""
+    try:
+        return _local_control_client().call(action, payload)
+    except LocalControlError as error:
+        if error.status in {401, 403}:
+            raise PermissionError("Inactive media principal or insufficient permission") from None
+        if error.status == 404:
+            raise FileNotFoundError("Saved video not found") from None
+        if error.status == 409:
+            raise FamilyContentStateConflict("Family content changed") from None
+        if error.status == 429:
+            raise MediaQuotaExceeded(error.retry_after_seconds) from None
+        raise RuntimeError("Private media authorization is unavailable") from None
+
+
+async def _require_local_principal(request: Request) -> Principal:
+    authorization = request.headers.get("authorization", "")
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not token or len(token) > 16_384:
+        raise HTTPException(status_code=401, detail="A sign-in session is required.")
+    try:
+        result = await asyncio.to_thread(_local_control_client().call, "verify-session", {"token": token})
+        value = result.get("principal")
+        if (
+            not isinstance(value, dict) or not isinstance(value.get("uid"), str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value["uid"])
+            or not isinstance(value.get("claims"), dict)
+            or (value.get("email") is not None and not isinstance(value["email"], str))
+        ):
+            raise ValueError("Invalid private session response")
+        return Principal(uid=value["uid"], email=value.get("email"), claims=value["claims"])
+    except LocalControlError as error:
+        if error.status in {401, 403}:
+            raise HTTPException(status_code=401, detail="The sign-in session is invalid or expired.") from None
+        raise HTTPException(status_code=503, detail="Authentication is temporarily unavailable.") from None
+    except Exception:
+        # Do not log token-bearing request or provider errors.
+        LOGGER.error("Could not verify the local sign-in session")
+        raise HTTPException(status_code=503, detail="Authentication is temporarily unavailable.") from None
+
+
 async def require_principal(request: Request) -> Principal:
-    """Verify a Firebase ID token, unless explicitly disabled for local development."""
+    """Verify the configured session, unless explicitly disabled for development."""
     if not AUTH_REQUIRED:
         return Principal(
             uid="local-development",
@@ -463,6 +521,9 @@ async def require_principal(request: Request) -> Principal:
             claims={},
             authentication_disabled=True,
         )
+
+    if AUTH_BACKEND == "local":
+        return await _require_local_principal(request)
 
     if firebase_auth is None:
         LOGGER.error("Authentication is required but firebase-admin is unavailable")
@@ -627,6 +688,17 @@ def _family_authorizes_parent(
 
 
 def _discover_family_sync(principal: Principal, requested_family_id: Optional[str]) -> str:
+    if AUTH_BACKEND == "local":
+        payload = {"principal": _principal_payload(principal)}
+        if requested_family_id:
+            payload["familyId"] = requested_family_id
+        result = _local_control_sync("family", payload)
+        family_id = result.get("familyId")
+        if not isinstance(family_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", family_id):
+            raise RuntimeError("Malformed private family response")
+        if requested_family_id and family_id != requested_family_id:
+            raise PermissionError("Wrong family returned")
+        return family_id
     if firebase_firestore is None:
         raise RuntimeError("Firestore support is unavailable")
     database = firebase_firestore.client(app=_firebase_app())
@@ -696,6 +768,11 @@ def _discover_family_sync(principal: Principal, requested_family_id: Optional[st
 
 
 def _validate_active_child_sync(principal: Principal, family_id: str) -> None:
+    if AUTH_BACKEND == "local":
+        if principal.claims.get("familyId") != family_id:
+            raise PermissionError("Child belongs to another family")
+        _discover_family_sync(principal, family_id)
+        return
     if firebase_firestore is None:
         raise RuntimeError("Firestore support is unavailable")
     child_id = str(principal.claims.get("childId") or "")
@@ -773,6 +850,16 @@ def _authorize_video_access_sync(
     video_id: str,
     media_reference: str,
 ) -> None:
+    if AUTH_BACKEND == "local":
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,180}", video_id):
+            raise PermissionError("Invalid saved video")
+        result = _local_control_sync("video-access", {
+            "principal": _principal_payload(principal), "familyId": family_id,
+            "videoId": video_id, "mediaReference": media_reference,
+        })
+        if result.get("allowed") is not True:
+            raise PermissionError("Saved video access was not authorized")
+        return
     if firebase_firestore is None:
         raise RuntimeError("Firestore support is unavailable")
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,180}", video_id):
@@ -857,6 +944,16 @@ async def resolve_authorized_family(
 def _validate_family_content_state_sync(
     family_id: str, expected_generation: int
 ) -> int:
+    if AUTH_BACKEND == "local":
+        result = _local_control_sync("content-state", {
+            "familyId": family_id, "contentGeneration": expected_generation,
+        })
+        generation = result.get("contentGeneration")
+        if type(generation) is not int or generation < 0:
+            raise RuntimeError("Malformed private family content generation")
+        if generation != expected_generation:
+            raise FamilyContentStateConflict("Family content generation changed")
+        return generation
     if firebase_firestore is None:
         raise RuntimeError("Firestore support is unavailable")
     snapshot = (
@@ -969,7 +1066,17 @@ def _consume_media_quota_sync(
     operation: str,
     current_time: Optional[datetime] = None,
 ) -> None:
-    """Atomically charge per-user and per-family durable Firestore quotas."""
+    """Atomically charge durable user and family quotas in the active database."""
+    if AUTH_BACKEND == "local":
+        if operation not in MEDIA_QUOTA_POLICIES:
+            raise RuntimeError("Unknown media quota operation")
+        result = _local_control_sync("consume-quota", {
+            "principal": _principal_payload(principal), "familyId": family_id,
+            "operation": operation,
+        })
+        if result.get("consumed") is not True:
+            raise RuntimeError("Durable media quota was not charged")
+        return
     if firebase_firestore is None:
         raise RuntimeError("Firestore support is unavailable")
     policy = MEDIA_QUOTA_POLICIES.get(operation)
@@ -1058,6 +1165,10 @@ async def consume_media_quota(
             ),
             headers={"Retry-After": str(error.retry_after_seconds)},
         ) from error
+    except FamilyContentStateConflict as error:
+        raise HTTPException(status_code=409, detail="Family content changed. Refresh and try again.") from error
+    except PermissionError as error:
+        raise HTTPException(status_code=403, detail="This family membership is no longer active.") from error
     except Exception as error:
         # Production must not fall back to an in-memory/per-instance allowance:
         # that would let callers bypass the quota by reaching another instance.
@@ -1576,15 +1687,26 @@ async def health_check(response: Response) -> dict[str, Any]:
             local_media.safe_path(MEDIA_DIR, "health", "health.mp4")
         except local_media.LocalMediaError:
             local_ready = False
+    local_authorization_ready = False
+    if AUTH_REQUIRED and AUTH_BACKEND == "local":
+        try:
+            result = await asyncio.to_thread(_local_control_client().call, "health", {})
+            local_authorization_ready = result.get("ready") is True
+        except Exception:
+            local_authorization_ready = False
+    authentication_ready = (
+        local_authorization_ready and STORAGE_BACKEND == "local"
+        if AUTH_BACKEND == "local"
+        else (firebase_admin is not None and firebase_firestore is not None
+              and (not REQUIRE_APP_CHECK or firebase_app_check is not None))
+    )
     ready = bool(executable and ffmpeg_executable) and (
         not AUTH_REQUIRED
         or (
-            firebase_admin is not None
-            and firebase_firestore is not None
+            authentication_ready
             and (local_ready if STORAGE_BACKEND == "local" else (
                 cloud_storage is not None and bool(STORAGE_BUCKET)
             ))
-            and (not REQUIRE_APP_CHECK or firebase_app_check is not None)
         )
     )
     if not ready:
@@ -1596,6 +1718,8 @@ async def health_check(response: Response) -> dict[str, Any]:
         "ytDlpAvailable": bool(executable),
         "ffmpegAvailable": bool(ffmpeg_executable),
         "authenticationRequired": AUTH_REQUIRED,
+        "authenticationBackend": AUTH_BACKEND,
+        "localAuthorizationReady": local_authorization_ready,
         "durableMediaQuotasRequired": AUTH_REQUIRED,
         "appCheckRequired": AUTH_REQUIRED and REQUIRE_APP_CHECK,
         "firebaseAppCheckAvailable": firebase_app_check is not None,
@@ -1880,6 +2004,8 @@ async def refresh_media_url(
                 request_body.video_id,
                 normalized_reference,
             )
+        except FamilyContentStateConflict as error:
+            raise HTTPException(status_code=409, detail="Family content changed. Refresh and try again.") from error
         except FileNotFoundError as error:
             raise HTTPException(status_code=404, detail="Saved video not found.") from error
         except PermissionError as error:
@@ -1980,6 +2106,8 @@ async def serve_media(family_id: str, filename: str, request: Request):
                         _authorize_video_access_sync, principal, family_id, video_id,
                         make_media_reference(family_id, filename),
                     )
+                except FamilyContentStateConflict as error:
+                    raise HTTPException(status_code=409, detail="Family content changed. Refresh and try again.") from error
                 except FileNotFoundError as error:
                     raise HTTPException(status_code=404, detail="Saved video not found.") from error
                 except PermissionError as error:

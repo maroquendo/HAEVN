@@ -1,24 +1,15 @@
-import { cert, getApps, initializeApp } from 'firebase-admin/app';
-import { getAppCheck } from 'firebase-admin/app-check';
-import { getAuth } from 'firebase-admin/auth';
-import { getFirestore } from 'firebase-admin/firestore';
-import { getMessaging } from 'firebase-admin/messaging';
-import { getStorage } from 'firebase-admin/storage';
+import type { AppCheck } from 'firebase-admin/app-check';
+import type { Messaging } from 'firebase-admin/messaging';
+import type { Storage } from 'firebase-admin/storage';
+import { createPostgresStore } from './postgres';
+import { localAdminAuth } from './localAuth';
 
-if (getApps().length === 0) {
-  initializeApp({
-    // A VPS key signs child custom tokens locally; keyless cloud deployments
-    // keep using their normal application-default credentials.
-    ...(process.env.FIREBASE_ADMIN_KEY_FILE ? { credential: cert(process.env.FIREBASE_ADMIN_KEY_FILE) } : {}),
-    projectId: process.env.GOOGLE_CLOUD_PROJECT || process.env.GCLOUD_PROJECT,
-    storageBucket: process.env.FIREBASE_STORAGE_BUCKET,
-  });
-}
-
-export const adminAuth = getAuth();
-export const adminAppCheck = getAppCheck();
-export const adminDb = getFirestore();
-export const adminMessaging = getMessaging();
-export const adminStorage = getStorage();
-
-adminDb.settings({ ignoreUndefinedProperties: true });
+export const localDatabase = createPostgresStore(process.env.DATABASE_URL || 'postgresql://localhost/haevn_unconfigured');
+// The domain services retain their document contract. Storage and transactions
+// now execute in PostgreSQL, without initializing a Firebase application.
+export const adminDb = localDatabase;
+export const adminAuth = localAdminAuth;
+const unavailable = (): never => { throw new Error('This Google service is not enabled in the Hostinger deployment.'); };
+export const adminAppCheck = { verifyToken: unavailable } as unknown as AppCheck;
+export const adminStorage = { bucket: unavailable } as unknown as Storage;
+export const adminMessaging = { sendEachForMulticast: unavailable } as unknown as Messaging;

@@ -2,10 +2,12 @@
 import React from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-const auth = vi.hoisted(() => ({ login: vi.fn(), google: vi.fn(), reset: vi.fn(), register: vi.fn() }));
+const auth = vi.hoisted(() => ({ login: vi.fn(), google: vi.fn(), reset: vi.fn(), register: vi.fn(), completeReset: vi.fn() }));
 vi.mock('../services/firebase', () => ({
   signInWithEmail: auth.login, signInWithGoogle: auth.google, sendPasswordReset: auth.reset,
   registerWithEmail: auth.register, validatePassword: () => ({ valid: true }),
+  getAuthAvailability: async () => ({ google: true, passwordReset: true, emailVerification: true }),
+  completePasswordReset: auth.completeReset,
 }));
 import LoginView from '../components/LoginView';
 import RegisterView from '../components/RegisterView';
@@ -14,6 +16,19 @@ beforeEach(() => { vi.clearAllMocks(); });
 afterEach(cleanup);
 
 describe('parent authentication controls', () => {
+  it('completes a reset link and removes the secret token from the browser address', async () => {
+    window.history.replaceState(null, '', '/?reset_password=1&token=synthetic-reset-token');
+    auth.completeReset.mockResolvedValue(undefined);
+    render(<LoginView {...loginProps} />);
+    expect(window.location.search).not.toContain('token=');
+    fireEvent.change(screen.getByLabelText('New password'), { target: { value: 'new-password-123' } });
+    fireEvent.change(screen.getByLabelText('Confirm new password'), { target: { value: 'new-password-123' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save new password' }));
+    await waitFor(() => expect(auth.completeReset).toHaveBeenCalledWith('synthetic-reset-token', 'new-password-123'));
+    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('password has been changed'));
+    expect(screen.getByLabelText('Password')).toHaveProperty('value', '');
+  }, 15000);
+
   it('prevents concurrent login requests and switching to child login during authentication', async () => {
     let reject!: (reason: Error) => void;
     auth.login.mockReturnValue(new Promise((_, fail) => { reject = fail; }));

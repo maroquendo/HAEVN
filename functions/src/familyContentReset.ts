@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { FieldValue, Timestamp } from 'firebase-admin/firestore';
+import { FieldValue, Timestamp } from './postgres';
 import { adminDb } from './admin';
 import { deleteFamilyMediaBeforeGeneration } from './mediaStorage';
 import { familyContentGeneration } from './familyContentBarrier';

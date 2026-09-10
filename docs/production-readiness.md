@@ -1,6 +1,10 @@
 # HAEVN production readiness and operations
 
-**Active deployment, September 6, 2026:** follow
+**Current release procedure:** follow [Hostinger local migration](hostinger-local-migration.md)
+for PostgreSQL, Better Auth, backups, preview verification and domain cutover.
+The current CI packages tested releases and has no Firebase publishing job.
+
+**Legacy deployment record, September 6, 2026:** follow
 [Hostinger operations](hostinger-operations.md). The existing VPS runs the Node
 API and private local media service at
 `https://haevn-api.srv1306301.hstgr.cloud`. Firebase supplies static Hosting,

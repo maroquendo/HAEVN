@@ -1,8 +1,11 @@
 import path from 'node:path';
 
 export const validateStandaloneEnvironment = (environment: NodeJS.ProcessEnv = process.env) => {
-  const projectId = environment.GOOGLE_CLOUD_PROJECT || environment.GCLOUD_PROJECT;
-  if (!projectId || !/^[a-z][a-z0-9-]{4,61}[a-z0-9]$/.test(projectId)) throw new Error('GOOGLE_CLOUD_PROJECT must identify the Firebase project.');
+  const projectId = 'haevn-hostinger';
+  if (!environment.DATABASE_URL?.startsWith('postgresql://')) throw new Error('DATABASE_URL must identify the dedicated PostgreSQL database.');
+  if (!environment.BETTER_AUTH_SECRET || environment.BETTER_AUTH_SECRET.length < 32) throw new Error('BETTER_AUTH_SECRET must have at least 32 characters.');
+  if (!environment.MEDIA_INTERNAL_API_SECRET || environment.MEDIA_INTERNAL_API_SECRET.length < 32) throw new Error('MEDIA_INTERNAL_API_SECRET must have at least 32 characters.');
+  if (environment.REQUIRE_APP_CHECK === 'true') throw new Error('Google App Check is unavailable in the local deployment.');
   if (!environment.CHILD_LOGIN_PEPPER || environment.CHILD_LOGIN_PEPPER.length < 32) throw new Error('CHILD_LOGIN_PEPPER must have at least 32 characters.');
   const appBaseUrl = environment.APP_BASE_URL;
   const origins = (environment.CORS_ORIGINS || appBaseUrl || '').split(',').map(origin => origin.trim()).filter(Boolean);
@@ -20,8 +23,8 @@ export const validateStandaloneEnvironment = (environment: NodeJS.ProcessEnv = p
     if (['capacitor://localhost', 'http://localhost', 'https://localhost'].includes(value)) continue;
     validateWebOrigin(value);
   }
-  const backend = environment.MEDIA_STORAGE_BACKEND || 'gcs';
-  if (!['gcs', 'local'].includes(backend)) throw new Error('MEDIA_STORAGE_BACKEND must be gcs or local.');
+  const backend = environment.MEDIA_STORAGE_BACKEND;
+  if (backend !== 'local') throw new Error('The Hostinger deployment requires MEDIA_STORAGE_BACKEND=local.');
   if (backend === 'local' && (!environment.MEDIA_LOCAL_DIR || !path.isAbsolute(environment.MEDIA_LOCAL_DIR))) {
     throw new Error('MEDIA_LOCAL_DIR must point to an absolute persistent mount.');
   }

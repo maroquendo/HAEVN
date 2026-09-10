@@ -1,4 +1,4 @@
-import { FieldValue, type DocumentReference, type Query, type QueryDocumentSnapshot, type UpdateData } from 'firebase-admin/firestore';
+import { FieldValue, type DocumentReference, type Query, type QueryDocumentSnapshot, type UpdateData } from './postgres';
 import { adminDb } from './admin';
 import { HttpError } from './http';
 

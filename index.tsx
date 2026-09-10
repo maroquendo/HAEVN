@@ -2,6 +2,7 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
+import SaveStatus from './components/SaveStatus';
 import './styles.css';
 
 const rootElement = document.getElementById('root');
@@ -11,7 +12,7 @@ if (!rootElement) {
 
 const root = ReactDOM.createRoot(rootElement);
 root.render(
-  <App />
+  <><App /><SaveStatus /></>
 );
 
 if ('serviceWorker' in navigator) {

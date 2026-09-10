@@ -1,5 +1,5 @@
 import type { DecodedIdToken } from 'firebase-admin/auth';
-import { FieldValue, Timestamp } from 'firebase-admin/firestore';
+import { FieldValue, Timestamp } from './postgres';
 import { adminDb } from './admin';
 import { normalizeContentGeneration } from './familyContentBarrier';
 import { HttpError } from './http';

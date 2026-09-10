@@ -1,0 +1,60 @@
+server {
+    listen 80;
+    listen [::]:80;
+    server_name __HOSTNAMES__;
+    location ^~ /.well-known/acme-challenge/ { root /var/www/haevn-acme; default_type text/plain; }
+    location / { return 301 https://__CANONICAL__$request_uri; }
+}
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name __HOSTNAMES__;
+    ssl_certificate /etc/letsencrypt/live/__CERTIFICATE__/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/__CERTIFICATE__/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    server_tokens off;
+    root __WEB_ROOT__;
+    index index.html;
+    client_max_body_size 1m;
+    access_log off;
+    error_log /var/log/nginx/haevn-local-error.log warn;
+    set $haevn_cache_control "no-cache, no-store, must-revalidate";
+    add_header Cache-Control $haevn_cache_control always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header X-Frame-Options SAMEORIGIN always;
+    add_header Referrer-Policy no-referrer always;
+    add_header Cross-Origin-Opener-Policy same-origin-allow-popups always;
+    add_header Permissions-Policy "camera=(), microphone=(self), geolocation=()" always;
+    add_header Content-Security-Policy "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'self'; form-action 'self'; script-src 'self' https://apis.google.com https://accounts.google.com https://www.youtube.com https://www.youtube-nocookie.com https://s.ytimg.com; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: https:; media-src 'self' blob: https:; frame-src 'self' https://accounts.google.com https://www.youtube.com https://www.youtube-nocookie.com https://www.instagram.com https://www.tiktok.com https://twitter.com https://x.com https://www.facebook.com; connect-src 'self' https://haevn-api.srv1306301.hstgr.cloud https://haevn-preview.srv1306301.hstgr.cloud https://gotohaevn.com https://www.gotohaevn.com; worker-src 'self' blob:; manifest-src 'self'" always;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header Connection "";
+    location ^~ /internal/ { return 404; }
+    location ^~ /api/haevn/ {
+        proxy_pass http://127.0.0.1:9124;
+        proxy_read_timeout 960s;
+        proxy_buffering off;
+    }
+    location ^~ /media/ {
+        proxy_pass http://127.0.0.1:9124;
+        proxy_read_timeout 120s;
+        proxy_buffering off;
+    }
+    location ^~ /api/ {
+        proxy_pass http://127.0.0.1:3102;
+        proxy_read_timeout 120s;
+    }
+    location = / { try_files /index.html =404; }
+    location = /index.html { try_files $uri =404; }
+    location = /sw.js { try_files $uri =404; }
+    location ^~ /assets/ {
+        set $haevn_cache_control "public, max-age=31536000, immutable";
+        try_files $uri =404;
+    }
+    location ~ /\. { return 404; }
+    location ^~ /.well-known/ { try_files $uri =404; }
+    location / { try_files $uri =404; }
+}

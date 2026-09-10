@@ -1,5 +1,5 @@
-import React, { useRef, useState } from 'react';
-import { signInWithEmail, sendPasswordReset, signInWithGoogle } from '../services/firebase';
+import React, { useEffect, useRef, useState } from 'react';
+import { signInWithEmail, sendPasswordReset, signInWithGoogle, getAuthAvailability, completePasswordReset, validatePassword } from '../services/firebase';
 import { HaevnLogo, GoogleIcon } from './icons';
 import ChildLoginView, { ChildLoginCredentials } from './ChildLoginView';
 import { User } from '../types';
@@ -22,6 +22,37 @@ const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, onRegister, onChi
   const [isLoading, setIsLoading] = useState(false);
   const pendingRef = useRef(false);
   const [showForgotPassword, setShowForgotPassword] = useState(false);
+  const [googleAvailable, setGoogleAvailable] = useState(false);
+  const [resetToken, setResetToken] = useState(() => {
+    const url = new URL(window.location.href);
+    return url.searchParams.get('reset_password') === '1' ? url.searchParams.get('token') || '' : '';
+  });
+  const [confirmPassword, setConfirmPassword] = useState('');
+  useEffect(() => {
+    let active = true;
+    void getAuthAvailability().then(value => { if (active) setGoogleAvailable(value.google); }).catch(() => undefined);
+    if (resetToken) {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('token'); url.searchParams.delete('reset_password');
+      window.history.replaceState(null, '', url.href);
+    }
+    return () => { active = false; };
+  }, []);
+
+  const handleResetPassword = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (pendingRef.current) return;
+    const validation = validatePassword(password);
+    if (!validation.valid) { setError(validation.error || 'Choose a stronger password.'); return; }
+    if (password !== confirmPassword) { setError('Passwords do not match.'); return; }
+    pendingRef.current = true; setIsLoading(true); setError('');
+    try {
+      await completePasswordReset(resetToken, password);
+      setResetToken(''); setPassword(''); setConfirmPassword('');
+      setSuccessMessage('Your password has been changed. Sign in with your new password.');
+    } catch (error: any) { setError(error.message || 'The password could not be changed.'); }
+    finally { pendingRef.current = false; setIsLoading(false); }
+  };
 
   const handleEmailLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -79,7 +110,7 @@ const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, onRegister, onChi
     setIsLoading(true);
     try {
       await sendPasswordReset(email.trim().toLowerCase());
-      setSuccessMessage('Password reset email sent! Check your inbox.');
+      setSuccessMessage('If this email has an account, a password reset link has been sent. Check your inbox.');
       setShowForgotPassword(false);
     } catch (err: any) {
       setError(err.message || 'Failed to send reset email.');
@@ -88,6 +119,19 @@ const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, onRegister, onChi
       setIsLoading(false);
     }
   };
+
+  if (resetToken) return (
+    <div className="flex min-h-screen items-center justify-center login-background p-4">
+      <form onSubmit={handleResetPassword} className="w-full max-w-sm rounded-3xl bg-white dark:bg-gray-900 p-8 space-y-4 shadow-xl">
+        <h1 className="text-xl font-bold text-gray-900 dark:text-white">Choose a new password</h1>
+        <input type="password" aria-label="New password" autoComplete="new-password" required minLength={8} maxLength={128} disabled={isLoading} value={password} onChange={event => setPassword(event.target.value)} placeholder="New password" className="w-full rounded-xl bg-gray-100 dark:bg-gray-800 p-3" />
+        <input type="password" aria-label="Confirm new password" autoComplete="new-password" required minLength={8} maxLength={128} disabled={isLoading} value={confirmPassword} onChange={event => setConfirmPassword(event.target.value)} placeholder="Confirm new password" className="w-full rounded-xl bg-gray-100 dark:bg-gray-800 p-3" />
+        {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
+        <button type="submit" disabled={isLoading} className="w-full rounded-xl bg-indigo-600 p-3 font-bold text-white disabled:opacity-50">{isLoading ? 'Saving…' : 'Save new password'}</button>
+        <button type="button" disabled={isLoading} onClick={() => { setResetToken(''); setPassword(''); }} className="w-full text-sm text-indigo-600">Back to sign in</button>
+      </form>
+    </div>
+  );
 
   if (activeTab === 'child') {
     return (
@@ -205,7 +249,7 @@ const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, onRegister, onChi
                 </button>
               </div>
 
-              <div className="relative my-6">
+              {googleAvailable && <><div className="relative my-6">
                 <div className="absolute inset-0 flex items-center">
                   <div className="w-full border-t border-gray-300 dark:border-gray-600"></div>
                 </div>
@@ -221,7 +265,7 @@ const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, onRegister, onChi
               >
                 <GoogleIcon className="w-5 h-5 mr-3" />
                 Continue with Google
-              </button>
+              </button></>}
 
               <div className="mt-6 text-center space-y-2">
                 <button

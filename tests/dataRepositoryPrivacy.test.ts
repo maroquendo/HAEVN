@@ -7,7 +7,8 @@ const mocks = vi.hoisted(() => ({
   writes: vi.fn(), commit: vi.fn(), listeners: new Map<string, (snapshot: unknown) => void>(),
 }));
 vi.mock('../services/firebase', () => ({ db: {} }));
-vi.mock('firebase/firestore', () => ({
+vi.mock('../services/localStore', () => ({
+  db: {},
   doc: (_db: unknown, ...parts: string[]) => parts.join('/'),
   collection: (_db: unknown, ...parts: string[]) => parts.join('/'),
   where: vi.fn(), query: (path: string) => path, serverTimestamp: () => 'server-time',

@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { FieldValue, type DocumentData, type UpdateData } from 'firebase-admin/firestore';
+import { FieldValue, type DocumentData, type UpdateData } from '../postgres';
 import { z } from 'zod';
 import { adminAuth, adminDb } from '../admin';
 import { cleanMember } from '../family';

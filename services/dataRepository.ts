@@ -12,7 +12,7 @@ import {
   type DocumentData,
   type QuerySnapshot,
   type Unsubscribe,
-} from 'firebase/firestore';
+} from './localStore';
 import {
   AppData,
   ChildPlaybackState,
@@ -25,7 +25,7 @@ import {
   Wish,
 } from '../types';
 import getInitialData from '../utils/data';
-import { db } from './firebase';
+import { db } from './localStore';
 
 type RepositoryErrorHandler = (error: Error) => void;
 

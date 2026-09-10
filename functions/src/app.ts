@@ -13,6 +13,9 @@ import notificationsRouter from './routes/notifications';
 import playbackRouter from './routes/playback';
 import sessionRouter from './routes/session';
 import subscriptionsRouter from './routes/subscriptions';
+import authRouter from './routes/auth';
+import dataRouter from './routes/data';
+import internalMediaRouter from './routes/internalMedia';
 
 export interface AppOptions { checkReady?: () => Promise<void> }
 
@@ -43,7 +46,9 @@ export const createApp = (options: AppOptions = {}) => {
     allowedHeaders: ['Authorization', 'Content-Type', 'X-Firebase-AppCheck'],
     maxAge: 3600,
   }));
-  app.use(express.json({ limit: '64kb', strict: true }));
+  app.use(express.json({ limit: '512kb', strict: true }));
+  app.use('/internal/media', internalMediaRouter);
+  app.use(authRouter);
 
   app.get('/api/health', (_request, response) => {
     response.json({ ok: true, service: 'haevn-api' });
@@ -61,6 +66,7 @@ export const createApp = (options: AppOptions = {}) => {
   app.use('/api', createAppCheckMiddleware(config.requireAppCheck));
 
   app.use(sessionRouter);
+  app.use(dataRouter);
   app.use(childrenRouter);
   app.use(familyContentRouter);
   app.use(familyDeletionRouter);

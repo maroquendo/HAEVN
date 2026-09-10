@@ -1,6 +1,13 @@
 # HAEVN media service deployment
 
-**Current production design, September 6, 2026:** use
+**Hostinger migration, September 9, 2026:** the website, Better Auth accounts,
+PostgreSQL data and private video service can run on the existing VPS. Follow
+[the local migration and release runbook](../docs/hostinger-local-migration.md)
+and `compose.local.yml`, `compose.postgres.yml`, `runtime.local.env.example`, and
+`nginx-local.conf.template`. A successful preview does not establish that the
+main domain has moved; the runbook lists the cutover gates.
+
+**Legacy deployment for rollback, September 6, 2026:** use
 [Hostinger operations](../docs/hostinger-operations.md) and
 [`deploy/hostinger`](../deploy/hostinger/). The Python service runs on the existing
 VPS with `MEDIA_STORAGE_BACKEND=local`, persistent private media, one processing
@@ -9,6 +16,31 @@ job at a time, and public origin
 authorization remain required. Google Cloud billing is disabled; neither Cloud
 Run nor Cloud Storage is used by the active deployment. This page does not
 establish that the website update has been published.
+
+## Local identity and database backend
+
+The Hostinger migration supports `AUTH_BACKEND=local` together with
+`MEDIA_STORAGE_BACKEND=local` and `MEDIA_AUTH_REQUIRED=true`. Configure
+`MEDIA_INTERNAL_API_URL=http://api:8080/internal/media` and a dedicated
+`MEDIA_INTERNAL_API_SECRET` of at least 32 characters, shared only with the Node
+API. Disable Firebase App Check for this backend (`MEDIA_REQUIRE_APP_CHECK=false`).
+No Firebase credentials are used in local mode; `AUTH_BACKEND=firebase` remains
+available for an explicit rollback while the optional libraries remain installed.
+
+The private Node API verifies bearer sessions, freshly checks family membership
+and saved-video assignments, validates content generations, and atomically charges
+the existing per-user/per-family processing quotas in PostgreSQL. Python never
+performs direct database reads or writes in local mode. Every signed playback and
+range request repeats authorization, so previously issued links stop working after
+child suspension, unassignment or family reset.
+
+Keep `/internal/` inaccessible at the public reverse proxy. The Python client uses
+the Docker service address, authenticates each request with the shared secret,
+ignores HTTP proxies and refuses redirects. The health endpoint probes the private
+API's actual database readiness; use a 10-second HTTP healthcheck timeout and a
+12-second container healthcheck timeout to accommodate its 8-second control call.
+An authorization/database outage fails closed and never falls back to an anonymous
+session or a per-process quota.
 
 ## Historical Cloud Run / Cloud Storage alternative — inactive
 

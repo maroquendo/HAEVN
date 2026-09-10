@@ -1,248 +1,224 @@
-import { initializeApp } from 'firebase/app';
+// Existing import path retained while authentication is hosted on HAEVN.
 import { Capacitor } from '@capacitor/core';
-import {
-    AppCheck,
-    CustomProvider,
-    ReCaptchaEnterpriseProvider,
-    getToken as getFirebaseAppCheckToken,
-    initializeAppCheck
-} from 'firebase/app-check';
-import {
-    getAuth,
-    initializeAuth,
-    indexedDBLocalPersistence,
-    GoogleAuthProvider,
-    signInWithPopup,
-    signInWithCredential,
-    signOut as firebaseSignOut,
-    signInWithEmailAndPassword,
-    createUserWithEmailAndPassword,
-    sendPasswordResetEmail,
-    sendEmailVerification,
-    signInWithCustomToken,
-    updateProfile,
-    User as FirebaseUser
-} from 'firebase/auth';
-import { User } from '../types';
-import { buildPublicAppUrl } from './appUrl';
+import type { User } from '../types';
 import { clearPendingRegistration, rememberPendingRegistration } from './registrationState';
 
-const firebaseConfig = {
-    apiKey: "AIzaSyBq6d2XV4gjy-3KuhPgSdsSsVabmGMxwIU",
-    authDomain: "gen-lang-client-0636949609.firebaseapp.com",
-    projectId: "gen-lang-client-0636949609",
-    storageBucket: "gen-lang-client-0636949609.firebasestorage.app",
-    messagingSenderId: "525364614633",
-    appId: "1:525364614633:web:0951be67bb82294e89e778",
-    measurementId: "G-HMS4C6BQ2J"
+const SESSION_KEY = 'haevn_local_session_v1';
+const IDENTITY_KEY = 'haevn_local_identity_v1';
+const FAMILY_SESSION_KEY = 'haevn_local_family_session_v1';
+const OFFLINE_AUTH_TTL_MS = 8 * 60 * 60 * 1000;
+const listeners = new Set<(user: LocalUser | null) => unknown>();
+let bearerToken: string | null = null;
+let revision = 0;
+let ready: Promise<void> | undefined;
+interface IdentityLease { version: 1; token: string; user: PublicUser; verifiedAt: number; expiresAt: number }
+let identityLease: IdentityLease | null = null;
+
+export interface AuthAvailability { google: boolean; passwordReset: boolean; emailVerification: boolean }
+interface PublicUser { uid: string; email: string | null; emailVerified: boolean; displayName: string | null; photoURL: string | null }
+export interface LocalUser extends PublicUser {
+  getIdToken(forceRefresh?: boolean): Promise<string>;
+  getIdTokenResult(forceRefresh?: boolean): Promise<{ claims: Record<string, unknown>; token: string }>;
+  reload(): Promise<void>;
+}
+export const auth: { currentUser: LocalUser | null } = { currentUser: null };
+
+const apiBase = (): string => {
+  const configured = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/$/, '');
+  if (Capacitor.isNativePlatform()) return (import.meta.env.VITE_NATIVE_API_BASE_URL || configured || 'https://gotohaevn.com').replace(/\/$/, '');
+  return configured || (import.meta.env.DEV ? '' : 'https://gotohaevn.com');
 };
 
-import { initializeFirestore, persistentLocalCache } from 'firebase/firestore';
+const request = async <T>(path: string, body?: Record<string, unknown>, token?: string | null): Promise<T> => {
+  const response = await fetch(`${apiBase()}/api/auth${path}`, {
+    method: body ? 'POST' : 'GET', credentials: 'omit',
+    headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(20_000),
+  });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) throw Object.assign(new Error(payload?.message || payload?.error || 'HAEVN could not complete sign-in. Please try again.'), { status: response.status, code: payload?.code });
+  if (!payload) throw new Error('HAEVN returned an unexpected response.');
+  return payload as T;
+};
 
-// Initialize Firebase
-export const firebaseApp = initializeApp(firebaseConfig);
-export const auth = Capacitor.isNativePlatform()
-    ? initializeAuth(firebaseApp, { persistence: indexedDBLocalPersistence })
-    : getAuth(firebaseApp);
-export const db = initializeFirestore(firebaseApp, {
-    localCache: persistentLocalCache()
+const notify = () => listeners.forEach(listener => { void Promise.resolve(listener(auth.currentUser)).catch(error => console.error('Session listener failed.', error)); });
+export const isOfflineAuthAllowed = (): boolean => Boolean(identityLease && auth.currentUser && bearerToken
+  && identityLease.token === bearerToken && identityLease.user.uid === auth.currentUser.uid
+  && identityLease.verifiedAt <= Date.now() + 60_000 && identityLease.expiresAt > Date.now());
+const rememberIdentity = (user: LocalUser, token: string, claims?: Record<string, unknown>) => {
+  const expiration = Number(claims?.exp) * 1000;
+  if (!Number.isFinite(expiration) || expiration <= Date.now()) return;
+  identityLease = { version: 1, token, user: { uid: user.uid, email: user.email, displayName: user.displayName, photoURL: user.photoURL, emailVerified: user.emailVerified },
+    verifiedAt: Date.now(), expiresAt: Math.min(expiration, Date.now() + OFFLINE_AUTH_TTL_MS) };
+  try { localStorage.setItem(IDENTITY_KEY, JSON.stringify(identityLease)); } catch { /* Offline startup is unavailable when storage is disabled. */ }
+};
+const readIdentity = (token: string): IdentityLease | null => {
+  try {
+    const value = JSON.parse(localStorage.getItem(IDENTITY_KEY) || 'null');
+    return value?.version === 1 && value.token === token && typeof value.user?.uid === 'string'
+      && Number.isFinite(value.verifiedAt) && value.verifiedAt <= Date.now() + 60_000
+      && Number.isFinite(value.expiresAt) && value.expiresAt > Date.now()
+      && value.expiresAt <= value.verifiedAt + OFFLINE_AUTH_TTL_MS ? value : null;
+  } catch { return null; }
+};
+const networkFailure = (error: any): boolean => error?.status >= 500 || error?.status === 408
+  || (!error?.status && (error instanceof TypeError || ['AbortError', 'TimeoutError'].includes(error?.name)));
+const userFrom = (input: PublicUser | any): LocalUser => {
+  const result: LocalUser = {
+    uid: input.uid || input.id, email: input.email || null, emailVerified: input.emailVerified === true,
+    displayName: input.displayName || input.name || null, photoURL: input.photoURL || input.image || null,
+    async getIdToken(forceRefresh = false) {
+      if (!bearerToken || auth.currentUser?.uid !== result.uid) throw new Error('Your session has ended. Sign in again.');
+      if (forceRefresh) await result.reload();
+      return bearerToken!;
+    },
+    async getIdTokenResult() {
+      const token = await result.getIdToken();
+      const session = await request<{ claims: Record<string, unknown> }>('/session', undefined, token);
+      return { claims: session.claims, token };
+    },
+    async reload() {
+      const token = await result.getIdToken();
+      const session = await request<{ user: PublicUser; claims: Record<string, unknown> }>('/session', undefined, token);
+      if (bearerToken === token && auth.currentUser?.uid === result.uid) { Object.assign(result, session.user); rememberIdentity(result, token, session.claims); }
+    },
+  };
+  return result;
+};
+
+const announceAuthChange = (nextUid: string | null) => {
+  let uid = auth.currentUser?.uid || identityLease?.user.uid || null;
+  if (!uid) {
+    try {
+      const cached = JSON.parse(localStorage.getItem(IDENTITY_KEY) || 'null');
+      if (cached?.version === 1 && typeof cached.user?.uid === 'string' && cached.token === localStorage.getItem(SESSION_KEY)) uid = cached.user.uid;
+    } catch { /* Invalid cache is not an identity. */ }
+  }
+  const preservePending = Boolean(uid && uid === nextUid);
+  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('haevn-auth-changing', { detail: { uid, nextUid, ...(preservePending ? { preservePending: true } : {}) } }));
+  identityLease = null;
+  try { localStorage.removeItem(IDENTITY_KEY); localStorage.removeItem(FAMILY_SESSION_KEY); } catch { /* Storage unavailable. */ }
+  return uid;
+};
+const clearPreviousData = async (uid: string | null, preservePending = false): Promise<void> => {
+  if (uid) await (await import('./localStore')).clearLocalDataForUser(uid, { preservePending });
+};
+const rememberSession = async (payload: { token: string; user: PublicUser | any; claims?: Record<string, unknown> }): Promise<LocalUser> => {
+  if (!payload.token || !(payload.user?.uid || payload.user?.id)) throw new Error('HAEVN did not return a usable session.');
+  const version = ++revision;
+  const previousUid = announceAuthChange(payload.user.uid || payload.user.id);
+  await clearPreviousData(previousUid, previousUid === (payload.user.uid || payload.user.id));
+  if (version !== revision) throw new Error('The active account changed. Please sign in again.');
+  bearerToken = payload.token; auth.currentUser = userFrom(payload.user);
+  try { localStorage.setItem(SESSION_KEY, payload.token); } catch { /* Session works with unavailable browser storage. */ }
+  rememberIdentity(auth.currentUser, payload.token, payload.claims);
+  notify(); return auth.currentUser;
+};
+
+const restoreSession = async (): Promise<void> => {
+  const version = revision;
+  let saved: string | null = null;
+  try { saved = localStorage.getItem(SESSION_KEY); } catch { /* Storage unavailable. */ }
+  if (saved) {
+    const cachedIdentity = readIdentity(saved);
+    try {
+      const session = await request<{ user: PublicUser; claims: Record<string, unknown> }>('/session', undefined, saved);
+      if (version !== revision) return;
+      bearerToken = saved;
+      if (auth.currentUser?.uid === session.user.uid) Object.assign(auth.currentUser, session.user);
+      else auth.currentUser = userFrom(session.user);
+      rememberIdentity(auth.currentUser, saved, session.claims);
+    } catch (error: any) {
+      if (version !== revision) return;
+      if (networkFailure(error) && cachedIdentity) {
+        bearerToken = saved; identityLease = cachedIdentity;
+        if (auth.currentUser?.uid !== cachedIdentity.user.uid) auth.currentUser = userFrom(cachedIdentity.user);
+      } else {
+        const uid = auth.currentUser?.uid || cachedIdentity?.user.uid || null;
+        if ([401, 403].includes(error.status)) {
+          announceAuthChange(null);
+          try { localStorage.removeItem(SESSION_KEY); } catch { /* Storage unavailable. */ }
+          await clearPreviousData(uid);
+        }
+        bearerToken = null; auth.currentUser = null; identityLease = null;
+      }
+    }
+  } else { bearerToken = null; auth.currentUser = null; }
+  if (version === revision) notify();
+};
+
+export const onAuthStateChanged = (_auth: typeof auth, callback: (user: LocalUser | null) => unknown): (() => void) => {
+  listeners.add(callback);
+  if (!ready) ready = restoreSession();
+  else void ready.then(() => { if (listeners.has(callback)) return callback(auth.currentUser); });
+  return () => { listeners.delete(callback); };
+};
+if (typeof window !== 'undefined') window.addEventListener('storage', event => {
+  if (event.key !== SESSION_KEY) return;
+  const version = ++revision;
+  const uid = announceAuthChange(null);
+  bearerToken = null; auth.currentUser = null;
+  ready = clearPreviousData(uid).then(async () => { if (revision === version) await restoreSession(); });
 });
-const googleProvider = new GoogleAuthProvider();
+if (typeof window !== 'undefined') window.addEventListener('online', () => { ready = restoreSession(); });
 
-const initializeAppProtection = async (): Promise<AppCheck | null> => {
-    try {
-        if (Capacitor.isNativePlatform()) {
-            const { FirebaseAppCheck } = await import('@capacitor-firebase/app-check');
-            await FirebaseAppCheck.initialize({ isTokenAutoRefreshEnabled: true });
-
-            // Firestore and Auth use the Firebase JavaScript SDK inside the
-            // WebView. Bridge native Play Integrity/App Attest tokens into that
-            // SDK so Firebase products and HAEVN's own APIs share one attestation.
-            return initializeAppCheck(firebaseApp, {
-                provider: new CustomProvider({
-                    getToken: async () => {
-                        const result = await FirebaseAppCheck.getToken({ forceRefresh: false });
-                        return {
-                            token: result.token,
-                            expireTimeMillis: result.expireTimeMillis || Date.now() + 50 * 60 * 1000,
-                        };
-                    },
-                }),
-                isTokenAutoRefreshEnabled: true,
-            });
-        }
-
-        const enterpriseSiteKey = (import.meta.env.VITE_RECAPTCHA_ENTERPRISE_SITE_KEY || '').trim();
-        if (!enterpriseSiteKey) return null;
-
-        return initializeAppCheck(firebaseApp, {
-            provider: new ReCaptchaEnterpriseProvider(enterpriseSiteKey),
-            isTokenAutoRefreshEnabled: true,
-        });
-    } catch (error) {
-        // App Check enforcement is enabled separately on the server/Firebase
-        // console. Keeping initialization non-fatal lets local development run
-        // without production attestation credentials while still failing closed
-        // once enforcement is switched on.
-        console.warn('Firebase App Check could not be initialized.', error);
-        return null;
-    }
+export const appCheckReady = Promise.resolve(null);
+export const getAppCheckToken = async (): Promise<null> => null;
+export const getAuthAvailability = (): Promise<AuthAvailability> => request('/config');
+export const registerWithEmail = async (email: string, password: string, displayName: string): Promise<LocalUser> => {
+  rememberPendingRegistration(email, displayName);
+  try { return rememberSession(await request('/register', { email, password, name: displayName })); }
+  catch (error) { clearPendingRegistration(email); throw error; }
 };
-
-export const appCheckReady = initializeAppProtection();
-
-export const getAppCheckToken = async (): Promise<string | null> => {
-    const appCheck = await appCheckReady;
-    if (!appCheck) return null;
-    try {
-        return (await getFirebaseAppCheckToken(appCheck, false)).token;
-    } catch (error) {
-        console.warn('Firebase App Check token could not be obtained.', error);
-        return null;
-    }
+export const signInWithEmail = async (email: string, password: string): Promise<LocalUser> => rememberSession(await request('/login', { email, password }));
+export const signInChildWithCustomToken = async (token: string): Promise<LocalUser> => rememberSession(await request('/child-exchange', { token }));
+export const signOut = async (): Promise<void> => {
+  const token = bearerToken;
+  revision += 1;
+  const uid = announceAuthChange(null);
+  bearerToken = null; auth.currentUser = null;
+  try { localStorage.removeItem(SESSION_KEY); } catch { /* Storage unavailable. */ }
+  try {
+    await clearPreviousData(uid);
+    if (token) await request('/logout', {}, token);
+  }
+  finally {
+    notify();
+  }
 };
-
-// ==================== GOOGLE AUTH ====================
-
-export const signInWithGoogle = async () => {
-    try {
-        if (Capacitor.isNativePlatform()) {
-            const { FirebaseAuthentication } = await import('@capacitor-firebase/authentication');
-            const nativeResult = await FirebaseAuthentication.signInWithGoogle();
-            const idToken = nativeResult.credential?.idToken;
-            if (!idToken) throw new Error('Google did not return a usable identity token.');
-            const credential = GoogleAuthProvider.credential(idToken);
-            return (await signInWithCredential(auth, credential)).user;
-        }
-        const result = await signInWithPopup(auth, googleProvider);
-        return result.user;
-    } catch (error) {
-        console.error("Error signing in with Google", error);
-        throw error;
-    }
-};
-
-// ==================== EMAIL/PASSWORD AUTH ====================
-
-/**
- * Register a new parent account with email and password
- */
-export const registerWithEmail = async (email: string, password: string, displayName: string) => {
-    rememberPendingRegistration(email, displayName);
-    let accountCreated = false;
-    try {
-        const result = await createUserWithEmailAndPassword(auth, email, password);
-        accountCreated = true;
-
-        // Update the user's display name
-        await updateProfile(result.user, {
-            displayName: displayName,
-        });
-
-        return result.user;
-    } catch (error: any) {
-        if (!accountCreated) clearPendingRegistration(email);
-        console.error("Error registering with email", error);
-        // Provide user-friendly error messages
-        if (error.code === 'auth/email-already-in-use') {
-            throw new Error('This email is already registered. Please sign in instead.');
-        } else if (error.code === 'auth/weak-password') {
-            throw new Error('Password is too weak. Please use at least 8 characters.');
-        } else if (error.code === 'auth/invalid-email') {
-            throw new Error('Please enter a valid email address.');
-        }
-        throw error;
-    }
-};
-
-/**
- * Sign in with email and password
- */
-export const signInWithEmail = async (email: string, password: string) => {
-    try {
-        const result = await signInWithEmailAndPassword(auth, email, password);
-        return result.user;
-    } catch (error: any) {
-        console.error("Error signing in with email", error);
-        // Provide user-friendly error messages
-        if (error.code === 'auth/user-not-found' || error.code === 'auth/wrong-password' || error.code === 'auth/invalid-credential') {
-            throw new Error('Invalid email or password. Please try again.');
-        } else if (error.code === 'auth/too-many-requests') {
-            throw new Error('Too many failed attempts. Please try again later.');
-        }
-        throw error;
-    }
-};
-
-/**
- * Send password reset email
- */
-export const sendPasswordReset = async (email: string) => {
-    try {
-        await sendPasswordResetEmail(auth, email);
-        return true;
-    } catch (error: any) {
-        console.error("Error sending password reset", error);
-        if (error.code === 'auth/user-not-found') {
-            throw new Error('No account found with this email address.');
-        }
-        throw error;
-    }
-};
-
-// ==================== SIGN OUT ====================
-
-export const signOut = async () => {
-    try {
-        if (Capacitor.isNativePlatform()) {
-            const { FirebaseAuthentication } = await import('@capacitor-firebase/authentication');
-            await FirebaseAuthentication.signOut().catch(error => {
-                console.warn('Native Firebase sign-out did not complete cleanly.', error);
-            });
-        }
-        await firebaseSignOut(auth);
-    } catch (error) {
-        console.error("Error signing out", error);
-        throw error;
-    }
-};
-
-/** Exchange the short-lived server-issued child token for a normal Firebase session. */
-export const signInChildWithCustomToken = async (customToken: string) => {
-    const result = await signInWithCustomToken(auth, customToken);
-    return result.user;
-};
-
-/** Invitations require a verified adult email before membership is changed. */
+export const sendPasswordReset = async (email: string): Promise<boolean> => { await request('/request-password-reset', { email }); return true; };
+export const completePasswordReset = async (token: string, newPassword: string): Promise<void> => { await request('/reset-password', { token, newPassword }); };
 export const sendVerificationEmail = async (inviteToken?: string): Promise<void> => {
-    if (!auth.currentUser) throw new Error('You must be signed in.');
-    await sendEmailVerification(auth.currentUser, {
-        url: buildPublicAppUrl('/', inviteToken ? { invite_token: inviteToken.trim() } : undefined),
-    });
+  if (!auth.currentUser) throw new Error('You must be signed in.');
+  await request('/send-verification-email', { ...(inviteToken ? { inviteToken } : {}) }, await auth.currentUser.getIdToken());
 };
 
-// ==================== HELPER FUNCTIONS ====================
-
-/**
- * Validate password strength (minimum 8 characters)
- */
-export const validatePassword = (password: string): { valid: boolean; error?: string } => {
-    if (password.length < 8) {
-        return { valid: false, error: 'Password must be at least 8 characters long.' };
-    }
-    return { valid: true };
-};
-
-/**
- * Helper to map Firebase user to our App's User type
- */
-export const mapFirebaseUserToAppUser = (firebaseUser: FirebaseUser, role: 'parent' | 'child' = 'parent'): User => {
-    return {
-        id: firebaseUser.uid,
-        name: firebaseUser.displayName || 'User',
-        avatarUrl: firebaseUser.photoURL || '/apple-touch-icon.png',
-        role: role,
-        status: 'active',
-        email: firebaseUser.email || '',
+export const signInWithGoogle = async (): Promise<LocalUser> => {
+  if (Capacitor.isNativePlatform()) throw new Error('Use email and password in the mobile app. Google sign-in is available on the HAEVN website.');
+  const popup = window.open('about:blank', 'haevn-google-sign-in', 'popup,width=500,height=680');
+  if (!popup) throw new Error('Allow the sign-in popup and try again.');
+  return new Promise((resolve, reject) => {
+    const expectedOrigin = new URL(apiBase() || window.location.origin).origin;
+    let complete = false;
+    const cleanup = () => { complete = true; window.removeEventListener('message', receive); window.clearInterval(closed); window.clearTimeout(timeout); popup.close(); };
+    const receive = (event: MessageEvent) => {
+      if (event.origin !== expectedOrigin || event.source !== popup || event.data?.type !== 'haevn-auth') return;
+      cleanup();
+      if (event.data.error) { reject(new Error(event.data.error)); return; }
+      void rememberSession(event.data).then(resolve, reject);
     };
+    window.addEventListener('message', receive);
+    const closed = window.setInterval(() => { if (!complete && popup.closed) { cleanup(); reject(new Error('Google sign-in was cancelled.')); } }, 500);
+    const timeout = window.setTimeout(() => { cleanup(); reject(new Error('Google sign-in timed out. Please try again.')); }, 120000);
+    popup.location.href = `${apiBase()}/api/auth/google/start?origin=${encodeURIComponent(window.location.origin)}`;
+  });
 };
+
+export const validatePassword = (password: string): { valid: boolean; error?: string } => {
+  if (password.length < 8) return { valid: false, error: 'Password must be at least 8 characters long.' };
+  if (password.length > 128) return { valid: false, error: 'Password must be at most 128 characters long.' };
+  return { valid: true };
+};
+export const mapFirebaseUserToAppUser = (user: LocalUser, role: 'parent' | 'child' = 'parent'): User => ({
+  id: user.uid, name: user.displayName || 'User', avatarUrl: user.photoURL || '/apple-touch-icon.png', role, status: 'active', email: user.email || '',
+});

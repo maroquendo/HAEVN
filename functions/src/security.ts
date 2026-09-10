@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import type { Request } from 'express';
-import { FieldValue, Timestamp } from 'firebase-admin/firestore';
+import { FieldValue, Timestamp } from './postgres';
 import { adminDb } from './admin';
 import { config } from './config';
 import { HttpError } from './http';

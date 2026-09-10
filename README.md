@@ -1,5 +1,12 @@
 # HAEVN
 
+The current code supports the website, accounts, database and private media on
+the existing Hostinger VPS. See [the local release runbook](docs/hostinger-local-migration.md)
+and [backup and recovery](deploy/hostinger/BACKUP.md). CI tests and packages releases;
+publishing is a separate verified Hostinger operation. Google billing is not
+required by this runtime. Cross-device push and outgoing account emails require
+their own configured delivery services.
+
 HAEVN is a family video-sharing app with parent-managed child profiles. A parent
 must create the profile before it can be used. The backend issues a child session
 only when the supplied name (trimmed, internal whitespace collapsed, and matched

@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../postgres';
 import { z } from 'zod';
 import { adminDb } from '../admin';
 import { asyncRoute, HttpError, requireAuth, requireFamilyMember } from '../http';

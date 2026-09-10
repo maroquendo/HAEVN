@@ -24,8 +24,7 @@ import { getRecommendedVideosForWish } from './services/geminiService';
 import { listenForForegroundPush, registerForPushNotifications, showLocalNotification, trustedNotificationPath, unregisterPushNotifications } from './services/notificationService';
 import getInitialData from './utils/data';
 import { extractCleanUrl } from './utils/videoUrlParser';
-import { auth, signOut, sendVerificationEmail } from './services/firebase';
-import { onAuthStateChanged } from 'firebase/auth';
+import { auth, signOut, sendVerificationEmail, onAuthStateChanged } from './services/firebase';
 import {
   activateChildSession,
   bootstrapParentFamily,
@@ -183,7 +182,7 @@ const App: React.FC = () => {
     [clockTick, currentFamily?.timezone]
   );
 
-  // Firebase owns both adult sessions and server-issued child sessions. The
+  // HAEVN owns both adult sessions and server-issued child sessions. The
   // backend is the only authority for family membership.
   useEffect(() => {
     let cancelled = false;
@@ -208,6 +207,12 @@ const App: React.FC = () => {
       setIsLoggingIn(false);
       if (firebaseUser) setAuthError('');
       clearLoadedFamilyData();
+
+      const authLink = new URL(window.location.href);
+      if (firebaseUser && authLink.searchParams.get('reset_password') === '1' && authLink.searchParams.has('token')) {
+        await signOut();
+        return;
+      }
 
       if (!firebaseUser) {
         setCurrentUser(null);

@@ -1,0 +1,34 @@
+name: haevn-database
+
+# This definition adopts the existing named volume; never use `down --volumes`.
+services:
+  postgres:
+    image: postgres:17-bookworm@sha256:051f7b7b3abdd564d5d1bd1e8c4b9c1b6e77087d1dd22020ede611c096a272e0
+    container_name: haevn-postgres-local
+    restart: unless-stopped
+    env_file: /opt/haevn/shared/local-secrets/postgres.env
+    command: ["-c", "max_connections=60", "-c", "shared_buffers=128MB"]
+    ports: ["127.0.0.1:55433:5432"]
+    volumes: ["postgres:/var/lib/postgresql/data"]
+    networks:
+      local: {aliases: [postgres]}
+    mem_limit: 512m
+    cpus: 0.5
+    pids_limit: 100
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+volumes:
+  postgres:
+    external: true
+    name: haevn_postgres_local
+networks:
+  local:
+    external: true
+    name: haevn_local

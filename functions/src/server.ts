@@ -1,12 +1,15 @@
 import { mkdir } from 'node:fs/promises';
 import { createApp } from './app';
-import { adminDb } from './admin';
+import { adminDb, localDatabase } from './admin';
+import { initializeLocalAuth, closeLocalAuth } from './localAuth';
 import { startBackgroundWorker } from './background';
 import { assertSafeDirectory, localMediaStorage } from './mediaStorage';
 import { validateStandaloneEnvironment } from './serverConfig';
 
 const start = async (): Promise<void> => {
   const settings = validateStandaloneEnvironment();
+  await localDatabase.initialize();
+  await initializeLocalAuth();
   const media = localMediaStorage();
   if (media) {
     await mkdir(media.root, { recursive: true, mode: 0o700 });
@@ -15,7 +18,7 @@ const start = async (): Promise<void> => {
   let probe: Promise<void> | undefined;
   let lastSuccessfulProbe = 0;
   let stopping = false;
-  const checkFirestore = async () => {
+  const checkDatabase = async () => {
     if (Date.now() - lastSuccessfulProbe < 30_000) return;
     if (!probe) {
       probe = adminDb.doc('systemState/readiness').get().then(() => { lastSuccessfulProbe = Date.now(); }).finally(() => { probe = undefined; });
@@ -23,21 +26,20 @@ const start = async (): Promise<void> => {
     let timeout: NodeJS.Timeout | undefined;
     try {
       await Promise.race([probe, new Promise<never>((_resolve, reject) => {
-        timeout = setTimeout(() => reject(new Error('Firestore readiness check timed out.')), 8000);
+        timeout = setTimeout(() => reject(new Error('Database readiness check timed out.')), 8000);
       })]);
     } finally { if (timeout) clearTimeout(timeout); }
   };
-  // Fail startup if credentials cannot actually read the database; accepting a
-  // service-account file alone is not evidence that the API can serve requests.
-  await checkFirestore();
+  // Fail startup unless the configured database can actually serve reads.
+  await checkDatabase();
   const worker = await startBackgroundWorker(settings.stateDirectory, settings.documentLimit);
   const app = createApp({ checkReady: async () => {
     if (stopping) throw new Error('The API is shutting down.');
     worker.assertHealthy();
-    await checkFirestore();
+    await checkDatabase();
   } });
   const server = app.listen(settings.port, '0.0.0.0', () => {
-    console.log('HAEVN API listening.', { port: settings.port, mediaBackend: process.env.MEDIA_STORAGE_BACKEND || 'gcs' });
+    console.log('HAEVN API listening.', { port: settings.port, mediaBackend: process.env.MEDIA_STORAGE_BACKEND || 'local' });
   });
   server.requestTimeout = 540_000;
   server.headersTimeout = 30_000;
@@ -55,6 +57,7 @@ const start = async (): Promise<void> => {
         worker.stop(),
       ]);
       await adminDb.terminate();
+      await closeLocalAuth();
       clearTimeout(deadline);
     } catch (error) { console.error('Graceful shutdown failed.', error); process.exitCode = 1; }
   };

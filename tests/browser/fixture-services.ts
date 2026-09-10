@@ -38,6 +38,8 @@ export const signInWithEmail = async (email: string, password: string) => {
 };
 export const signInWithGoogle = async () => setUser(parent);
 export const sendPasswordReset = async () => true;
+export const getAuthAvailability = async () => ({ google: true, passwordReset: true, emailVerification: true });
+export const completePasswordReset = async () => undefined;
 export const sendVerificationEmail = async () => undefined;
 export const validatePassword = (password: string) => ({ valid: password.length >= 8, error: 'Password must be at least 8 characters long.' });
 export const registerWithEmail = async () => setUser(parent);

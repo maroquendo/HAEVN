@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Router } from 'express';
-import { FieldValue, Timestamp } from 'firebase-admin/firestore';
+import { FieldValue, Timestamp } from '../postgres';
 import { z } from 'zod';
 import { adminDb } from '../admin';
 import { config } from '../config';

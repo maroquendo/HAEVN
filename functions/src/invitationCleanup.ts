@@ -1,4 +1,4 @@
-import { FieldValue, Timestamp } from 'firebase-admin/firestore';
+import { FieldValue, Timestamp } from './postgres';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 import { adminDb } from './admin';
 import { config } from './config';

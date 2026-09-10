@@ -261,6 +261,7 @@ export const listenForForegroundPush = async (
     };
   }
 
+  if (!import.meta.env.VITE_FIREBASE_VAPID_KEY?.trim()) return () => undefined;
   const { getMessaging, isSupported, onMessage } = await import('firebase/messaging');
   if (!(await isSupported())) return () => undefined;
 

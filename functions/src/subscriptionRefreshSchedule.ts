@@ -1,4 +1,4 @@
-import { FieldPath } from 'firebase-admin/firestore';
+import { FieldPath } from './postgres';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 import { adminDb } from './admin';
 import { normalizeContentGeneration } from './familyContentBarrier';

@@ -16,7 +16,7 @@ export class ApiError extends Error {
 }
 
 const normalizeBaseUrl = (value?: string): string => (value || '').trim().replace(/\/$/, '');
-const PRODUCTION_API_BASE_URL = 'https://haevn-api.srv1306301.hstgr.cloud';
+const PRODUCTION_API_BASE_URL = 'https://gotohaevn.com';
 
 export const getConfiguredApiBaseUrl = (): string => {
   const configured = normalizeBaseUrl(import.meta.env.VITE_API_BASE_URL);
@@ -33,8 +33,8 @@ export const getConfiguredMediaApiBaseUrl = (): string => {
     : sharedMediaUrl;
   if (configured) return configured;
 
-  // Static Hosting and the Hostinger backend have separate origins. Native apps
-  // also use the public backend; only browser development uses local FastAPI.
+  // The hosted website and API share an origin. Local media development uses
+  // the separate Python service.
   return import.meta.env.DEV && !Capacitor.isNativePlatform()
     ? 'http://localhost:9123'
     : getConfiguredApiBaseUrl();

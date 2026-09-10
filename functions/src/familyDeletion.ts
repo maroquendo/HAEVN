@@ -1,4 +1,4 @@
-import { FieldValue, Timestamp, type DocumentReference, type Query, type QueryDocumentSnapshot } from 'firebase-admin/firestore';
+import { FieldValue, Timestamp, type DocumentReference, type Query, type QueryDocumentSnapshot } from './postgres';
 import { adminAuth, adminDb } from './admin';
 import { listFamilyMediaObjects } from './mediaStorage';
 import { HttpError } from './http';
@@ -222,6 +222,7 @@ const listGlobalFamilyDocuments = async (familyId: string): Promise<QueryDocumen
     boundedQuery(adminDb.collection('activeFamilyInvites').where('familyId', '==', familyId), 'active invitations'),
     boundedQuery(adminDb.collection('notificationTokenOwners').where('familyId', '==', familyId), 'notification owners'),
     boundedQuery(adminDb.collection('users').where('familyId', '==', familyId), 'user mappings'),
+    boundedQuery(adminDb.collection('mutationReceipts').where('familyId', '==', familyId), 'saved mutation receipts'),
   ]);
   return groups.flat();
 };

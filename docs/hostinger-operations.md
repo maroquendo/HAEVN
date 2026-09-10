@@ -1,6 +1,11 @@
 # HAEVN Hostinger operations
 
-This is the active deployment runbook as of September 6, 2026. HAEVN uses the
+This page records the legacy deployment from September 6, 2026. For the local
+PostgreSQL/Better Auth runtime and current release process, follow
+[Hostinger local migration](hostinger-local-migration.md). The historical status
+below does not describe the current domain certificate or prove a later cutover.
+
+At that checkpoint, HAEVN used the
 existing Hostinger VPS for the API and private video processing, with free-plan
 Firebase Hosting, Authentication, and Firestore. The updated website is live at
 `https://www.gotohaevn.com` and the Firebase default hostname. The apex
