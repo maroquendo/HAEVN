@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { randomInt, randomUUID } from 'node:crypto';
+import { generateKeyPairSync, randomInt, randomUUID, sign } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { authPool, closeLocalAuth, exchangeChildToken, getLocalAuth, importFirebaseUsers, initializeLocalAuth, localAdminAuth, verifyLegacyPassword } from '../src/localAuth';
 
@@ -42,10 +42,12 @@ describe.skipIf(!databaseUrl)('PostgreSQL authentication integration', { timeout
   };
   beforeAll(async () => {
     if (!new URL(databaseUrl!).pathname.includes('auth_test')) throw new Error('Use an isolated auth_test database.');
-    previous = Object.fromEntries(['DATABASE_URL', 'BETTER_AUTH_SECRET', 'AUTH_BASE_URL', 'LEGACY_AUTH_HASH_CONFIG_FILE'].map(key => [key, process.env[key]]));
+    previous = Object.fromEntries(['DATABASE_URL', 'BETTER_AUTH_SECRET', 'AUTH_BASE_URL', 'LEGACY_AUTH_HASH_CONFIG_FILE', 'GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'].map(key => [key, process.env[key]]));
     process.env.DATABASE_URL = databaseUrl;
     process.env.BETTER_AUTH_SECRET = randomUUID() + randomUUID();
     process.env.AUTH_BASE_URL = 'http://localhost:3101';
+    process.env.GOOGLE_CLIENT_ID = 'haevn-native-test.apps.googleusercontent.com';
+    process.env.GOOGLE_CLIENT_SECRET = 'synthetic-test-secret';
     folder = await mkdtemp(join(tmpdir(), 'haevn-auth-test-'));
     const path = join(folder, 'public-fixture-hash-config.json');
     await writeFile(path, JSON.stringify(legacy));
@@ -93,6 +95,37 @@ describe.skipIf(!databaseUrl)('PostgreSQL authentication integration', { timeout
     await localAdminAuth.revokeRefreshTokens(payload.user.id);
     await expect(localAdminAuth.verifyIdToken(payload.token)).rejects.toMatchObject({ code: 'auth/invalid-id-token' });
     await expect(localAdminAuth.verifyIdToken(second.token)).rejects.toMatchObject({ code: 'auth/invalid-id-token' });
+  });
+
+  it('verifies native Google tokens cryptographically and preserves the imported provider UID', async () => {
+    const keys = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const jwk = { ...keys.publicKey.export({ format: 'jwk' }), kid: 'haevn-test-key', alg: 'RS256', use: 'sig' };
+    const transport = vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url !== 'https://www.googleapis.com/oauth2/v3/certs') throw new Error('Unexpected external request in Google verification test');
+      return new Response(JSON.stringify({ keys: [jwk] }), { headers: { 'Content-Type': 'application/json' } });
+    });
+    const issue = (changes: Record<string, unknown> = {}, privateKey = keys.privateKey) => {
+      const now = Math.floor(Date.now() / 1000);
+      const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+      const data = `${encode({ alg: 'RS256', kid: jwk.kid })}.${encode({
+        iss: 'https://accounts.google.com', aud: process.env.GOOGLE_CLIENT_ID, sub: 'public-test-google-sub',
+        iat: now, exp: now + 3600, email: `${prefix}-google@example.test`, email_verified: true, name: 'Test Google Parent', ...changes,
+      })}`;
+      return `${data}.${sign('RSA-SHA256', Buffer.from(data), privateKey).toString('base64url')}`;
+    };
+    try {
+      const accepted = await call('/sign-in/social', { provider: 'google', idToken: { token: issue() } });
+      expect(accepted.status).toBe(200);
+      const session = await accepted.json() as any;
+      expect(session.user.id).toBe(googleUid);
+      expect((await localAdminAuth.verifyIdToken(session.token)).uid).toBe(googleUid);
+      const otherKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey;
+      for (const token of [issue({ aud: 'another-app' }), issue({ iss: 'https://attacker.invalid' }),
+        issue({ exp: 1 }), issue({}, otherKey), issue({ sub: '' })]) {
+        expect((await call('/sign-in/social', { provider: 'google', idToken: { token } })).status).toBe(401);
+      }
+    } finally { transport.mockRestore(); }
   });
 
   it('keeps child claims bound to each session and consumes each exchange only once', async () => {

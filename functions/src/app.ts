@@ -19,11 +19,11 @@ import internalMediaRouter from './routes/internalMedia';
 
 export interface AppOptions { checkReady?: () => Promise<void> }
 
-/** Shared HTTP surface for Cloud Functions and the standalone private API. */
+/** HTTP surface for the standalone private API. */
 export const createApp = (options: AppOptions = {}) => {
   const app = express();
   app.disable('x-powered-by');
-  // Cloud Functions is the single trusted edge hop. Express therefore derives
+  // Nginx is the single trusted edge hop. Express therefore derives
   // request.ip from the right-most forwarded address instead of trusting a
   // caller-controlled first X-Forwarded-For value.
   app.set('trust proxy', 1);

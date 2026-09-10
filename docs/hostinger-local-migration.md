@@ -41,6 +41,15 @@ builds that use the old API require a newly built application before that API ca
 be retired. Preserve any published Android App Links metadata; do not invent a
 release signing fingerprint.
 
+Native Google sign-in uses the existing Capacitor plugin with `skipNativeAuth`
+and exchanges its Google ID token for a local HAEVN session. The server verifies
+the provider token and preserves the imported Google account's user ID. Device
+verification remains required: `android/app/google-services.json` is currently
+absent and must be restored from the existing Android app configuration, with its
+existing signing registration and the same web OAuth client used by the server.
+No iOS project is present in this checkout. These SDK files do not require a new
+billing account; do not treat an Android compile check as a successful device login.
+
 ## Initial migration and cutover
 
 1. Back up the old release, runtime secrets, media and database. Export Firebase

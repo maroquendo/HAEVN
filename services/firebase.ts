@@ -183,6 +183,11 @@ export const signOut = async (): Promise<void> => {
     if (token) await request('/logout', {}, token);
   }
   finally {
+    if (Capacitor.isNativePlatform()) {
+      // Clear the native provider chooser and any session left by older builds.
+      // HAEVN's own bearer session has already been removed above.
+      await import('@capacitor-firebase/authentication').then(({ FirebaseAuthentication }) => FirebaseAuthentication.signOut()).catch(() => undefined);
+    }
     notify();
   }
 };
@@ -194,7 +199,14 @@ export const sendVerificationEmail = async (inviteToken?: string): Promise<void>
 };
 
 export const signInWithGoogle = async (): Promise<LocalUser> => {
-  if (Capacitor.isNativePlatform()) throw new Error('Use email and password in the mobile app. Google sign-in is available on the HAEVN website.');
+  if (Capacitor.isNativePlatform()) {
+    const { FirebaseAuthentication } = await import('@capacitor-firebase/authentication');
+    // Obtain the provider credential without creating a Firebase Auth session.
+    const result = await FirebaseAuthentication.signInWithGoogle({ skipNativeAuth: true });
+    const idToken = result.credential?.idToken;
+    if (!idToken || idToken.length > 8192) throw new Error('Google did not return a usable sign-in credential. Please try again.');
+    return rememberSession(await request('/google/native', { idToken }));
+  }
   const popup = window.open('about:blank', 'haevn-google-sign-in', 'popup,width=500,height=680');
   if (!popup) throw new Error('Allow the sign-in popup and try again.');
   return new Promise((resolve, reject) => {

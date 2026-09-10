@@ -38,8 +38,14 @@ export const optionalAuth = async (
   try {
     request.authToken = await adminAuth.verifyIdToken(header.slice('Bearer '.length), true);
     next();
-  } catch {
-    next(new HttpError(401, 'Your session is invalid or expired.', 'invalid_auth_token'));
+  } catch (error: any) {
+    if (typeof error?.code === 'string' && error.code.startsWith('auth/')) {
+      next(new HttpError(401, 'Your session is invalid or expired.', 'invalid_auth_token'));
+    } else {
+      // A database outage must not look like revocation: clients retain their
+      // bounded offline cache and retry verification when the service recovers.
+      next(new HttpError(503, 'Sign-in verification is temporarily unavailable.', 'auth_unavailable'));
+    }
   }
 };
 

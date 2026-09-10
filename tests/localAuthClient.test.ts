@@ -1,13 +1,16 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const clearData = vi.hoisted(() => vi.fn(async () => undefined));
+const native = vi.hoisted(() => ({ isNativePlatform: vi.fn(() => false), google: vi.fn(), signOut: vi.fn(async () => undefined) }));
+vi.mock('@capacitor/core', () => ({ Capacitor: { isNativePlatform: native.isNativePlatform } }));
+vi.mock('@capacitor-firebase/authentication', () => ({ FirebaseAuthentication: { signInWithGoogle: native.google, signOut: native.signOut } }));
 vi.mock('../services/localStore', () => ({ clearLocalDataForUser: clearData }));
-import { auth, onAuthStateChanged, signInChildWithCustomToken, signInWithEmail, signOut, sendPasswordReset } from '../services/firebase';
+import { auth, onAuthStateChanged, signInChildWithCustomToken, signInWithEmail, signInWithGoogle, signOut, sendPasswordReset } from '../services/firebase';
 
 const key = 'haevn_local_session_v1';
 const parent = { uid: 'parent-new', email: 'parent@example.test', displayName: 'Parent', emailVerified: true, photoURL: null };
 const json = (payload: unknown, status = 200) => new Response(JSON.stringify(payload), { status, headers: { 'Content-Type': 'application/json' } });
-beforeEach(() => { localStorage.clear(); vi.clearAllMocks(); });
+beforeEach(() => { localStorage.clear(); vi.clearAllMocks(); native.isNativePlatform.mockReturnValue(false); });
 afterEach(async () => {
   vi.stubGlobal('fetch', vi.fn(async () => json({ status: true })));
   await signOut();
@@ -15,6 +18,32 @@ afterEach(async () => {
 });
 
 describe('local session client', () => {
+  it('exchanges only the native Google ID token for the imported local account', async () => {
+    native.isNativePlatform.mockReturnValue(true);
+    native.google.mockResolvedValue({ credential: { idToken: 'provider-token', accessToken: 'must-not-send' }, user: { uid: 'must-not-trust' } });
+    const fetch = vi.fn(async (_url: string, _options: RequestInit) => json({ token: 'local-google-session', user: parent }));
+    vi.stubGlobal('fetch', fetch);
+    const user = await signInWithGoogle();
+    expect(native.google).toHaveBeenCalledWith({ skipNativeAuth: true });
+    expect(fetch.mock.calls[0][0]).toContain('/api/auth/google/native');
+    expect(JSON.parse(fetch.mock.calls[0][1].body as string)).toEqual({ idToken: 'provider-token' });
+    expect(user.uid).toBe(parent.uid);
+    expect(await user.getIdToken()).toBe('local-google-session');
+    await signOut();
+    expect(native.signOut).toHaveBeenCalled();
+  });
+
+  it('keeps native cancellation or missing provider credentials signed out', async () => {
+    native.isNativePlatform.mockReturnValue(true);
+    const fetch = vi.fn(); vi.stubGlobal('fetch', fetch);
+    native.google.mockRejectedValueOnce(new Error('Google sign-in cancelled'));
+    await expect(signInWithGoogle()).rejects.toThrow('cancelled');
+    native.google.mockResolvedValueOnce({ credential: null });
+    await expect(signInWithGoogle()).rejects.toThrow('usable sign-in credential');
+    expect(fetch).not.toHaveBeenCalled();
+    expect(auth.currentUser).toBeNull();
+  });
+
   it('does not let an earlier saved-session request overwrite a new sign-in', async () => {
     localStorage.setItem(key, 'old-token');
     let restore!: (response: Response) => void;

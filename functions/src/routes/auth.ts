@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { config } from '../config';
 import { asyncRoute, HttpError, requireFamilyMember } from '../http';
 import { authAvailability, authBaseUrl, exchangeChildToken, getLocalAuth, localAdminAuth, publicAuthUser } from '../localAuth';
+import { consumeFixedWindowQuotas, requestNetworkAddress } from '../security';
 
 const router = Router();
 const email = z.string().trim().email().max(254).refine(value => !value.toLowerCase().endsWith('@children.haevn.invalid'));
@@ -134,6 +135,20 @@ const popupOrigin = (request: Request): string => {
   if (![...config.corsOrigins, config.appBaseUrl].includes(origin)) throw new HttpError(400, 'Invalid sign-in destination.', 'invalid_origin');
   return origin;
 };
+
+router.post('/api/auth/google/native', asyncRoute(async (request, response) => {
+  if (!authAvailability().google) throw new HttpError(503, 'Google sign-in is not configured.', 'google_unavailable');
+  const body = parsedBody(z.object({
+    idToken: z.string().min(32).max(8192).regex(/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/),
+  }).strict(), request);
+  await consumeFixedWindowQuotas([{ scope: `google-native\0${requestNetworkAddress(request)}`, limit: 10, windowMs: 60_000 }]);
+  // Better Auth verifies Google's signature, issuer, audience and expiry, then
+  // resolves the verified provider subject to the existing imported account.
+  // Never accept a caller-provided UID, email, profile or provider selection.
+  await sendSessionResponse(await forward(request, '/sign-in/social', {
+    provider: 'google', idToken: { token: body.idToken },
+  }), response);
+}));
 
 router.get('/api/auth/google/start', asyncRoute(async (request, response) => {
   if (!authAvailability().google) throw new HttpError(503, 'Google sign-in is not configured.', 'google_unavailable');
