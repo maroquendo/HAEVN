@@ -1,125 +1,134 @@
 # HAEVN
 
-The current code supports the website, accounts, database and private media on
-the existing Hostinger VPS. See [the local release runbook](docs/hostinger-local-migration.md)
-and [backup and recovery](deploy/hostinger/BACKUP.md). CI tests and packages releases;
-publishing is a separate verified Hostinger operation. Google billing is not
-required by this runtime. Cross-device push and outgoing account emails require
-their own configured delivery services.
+HAEVN is a private family video-sharing app with parent-managed child profiles.
+Parents curate videos; the backend downloads and transcodes them into private
+MP4 files so children never see provider comments, links, or recommendations.
 
-HAEVN is a family video-sharing app with parent-managed child profiles. A parent
-must create the profile before it can be used. The backend issues a child session
-only when the supplied name (trimmed, internal whitespace collapsed, and matched
-case-insensitively) and PIN produce the same server-only credential lookup as the
-parent-created profile. New profiles receive a six-digit PIN; migrated legacy
-profiles may retain a four-to-six-digit PIN.
+| Who | Device | How |
+| --- | --- | --- |
+| Parent | Android phone | Capacitor app (`android/`) or the website |
+| Child | iPad | The website in Safari (no native Apple app) |
 
-## Android parent, iPad browser
+> **Release status (November 2026):** the PostgreSQL/Better Auth release runs as
+> a preview at `https://haevn-preview.srv1306301.hstgr.cloud`. `gotohaevn.com`
+> still serves the September 6 Firebase-backed release until the domain cutover
+> in [the Hostinger runbook](docs/hostinger-local-migration.md) is completed.
+> Run `python execution/cutover_preflight.py --help` for the go/no-go checks.
 
-The intended setup is an Android phone for the parent and the hosted website in
-Safari on each child's iPad. There is no native Apple app to build or submit.
-Open the website and sign in with the child name and PIN the parent created;
-parent preview mode is only a UI preview, not a separate child-authenticated
-session.
+## Product rules
 
-Adding the website to the iPad Home Screen is optional for ordinary use. Web Push
-on iPadOS 16.4 or newer requires a Home Screen web app and permission requested
-from a user action; it does not require Apple Developer Program membership.
-See [WebKit's Web Push guidance](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/).
+- A parent must create a child profile before it can be used. The backend issues
+  a child session only when the supplied name (trimmed, internal whitespace
+  collapsed, matched case-insensitively) and PIN match the parent-created
+  profile. New profiles receive a six-digit PIN; migrated legacy profiles may
+  keep a four-to-six-digit PIN. Parent **Child View** is a PIN-gated UI preview,
+  not a child-authenticated session.
+- **Strict Privacy** is on by default. It requires a successfully processed
+  private MP4 and never falls back to a provider player. Families that
+  explicitly disabled it keep that choice.
+- Children cannot post family comments. Adult notes are stored separately from
+  child-readable video records.
+- Adding the website to the iPad Home Screen is optional. Web Push on iPadOS
+  16.4+ needs a Home Screen web app and a user-initiated permission request; see
+  [WebKit's Web Push guidance](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/).
 
-Strict Privacy defaults to enabled for new/default controls. It requires a
-successfully processed private MP4 and does not fall back to an external provider
-player when processing or playback fails. Keep it enabled to avoid provider
-comments, links, and recommendations; existing families that explicitly disabled
-it retain that choice. Children cannot post family comments. Adult notes are
-stored separately from child-readable video records.
+## Architecture (Hostinger VPS)
 
-## Where data lives
+Everything runs on the existing Hostinger VPS; no Google Cloud billing is
+required. Google remains an optional sign-in provider.
 
-The production data plane is Firebase project `gen-lang-client-0636949609`:
+| Component | Location |
+| --- | --- |
+| Website | Static Vite build served by host Nginx from `/opt/haevn/web/<release>` |
+| API (`functions/`) | Node/Express container `haevn-api:<release>`, localhost port 3102, `/api/*` |
+| Accounts | Better Auth inside the API (email/password, optional Google) |
+| Database | PostgreSQL container `haevn-postgres-local`, volume `haevn_postgres_local` |
+| Media service (`execution/`) | Python container `haevn-media:<release>`, localhost port 9124, `/api/haevn/*` and `/media/*` |
+| Private media and worker state | `/opt/haevn/shared/local-media`, `/opt/haevn/shared/local-state` |
+| Secrets | `/opt/haevn/shared/local-secrets/runtime.env` (root, mode 0600) |
+| Backups | `execution/backup_local.py` via `haevn-backup.timer`, see [BACKUP.md](deploy/hostinger/BACKUP.md) |
 
-- Cloud Firestore stores families, members, videos, wishes, subscriptions,
-  playback, usage, settings, invitations, and device registrations. Adult-only
-  notes live at `families/{familyId}/videoNotes/{videoId}`. Family
-  records live below `families/{familyId}`; child login lookups, invitations,
-  rate limits, and notification-token ownership are backend-only global records.
-- Firebase Authentication stores adult accounts and accepts backend-issued
-  custom tokens for child sessions.
-- Cloud Storage bucket `gen-lang-client-0636949609.firebasestorage.app` stores
-  downloaded media below `families/{familyId}/media/`.
-- Cloud Functions exposes authenticated application routes plus narrowly scoped
-  public health, invitation-inspection, and child-session exchanges, and sends
-  FCM events.
-- Cloud Run hosts the bounded media download/transcode service.
+Configuration: [`compose.postgres.yml`](deploy/hostinger/compose.postgres.yml),
+[`compose.local.yml`](deploy/hostinger/compose.local.yml),
+[`nginx-local.conf.template`](deploy/hostinger/nginx-local.conf.template) and
+[`runtime.local.env.example`](deploy/hostinger/runtime.local.env.example).
+The files without `local` in their name (`compose.yml`, `nginx.conf`,
+`nginx-http.conf`, `runtime.env.example`) belong to the Firebase-backed
+rollback deployment only.
 
-Firestore's physical region is a deployed-resource setting and **cannot be
-determined from this repository's configuration**. Confirm it in the Firebase
-console before deploying another environment. Browser IndexedDB/local storage is
-only a cache or preference store, not the authoritative family database.
+Browser IndexedDB/local storage is only a cache or preference store, never the
+authoritative family database.
+
+### Legacy Firebase deployment (rollback only)
+
+Until cutover, `gotohaevn.com` uses Firebase Hosting, Firebase Authentication and
+Firestore in project `gen-lang-client-0636949609` (`us-central1`, free tier,
+billing disabled), with the API at `https://haevn-api.srv1306301.hstgr.cloud`.
+See [hostinger-operations.md](docs/hostinger-operations.md). Do not delete that
+project, its credentials, or its data until the new deployment has accepted
+real writes and a rollback window has passed.
 
 ## Local development
 
-Prerequisites: Node.js 22 or newer, Java 21 for the Capacitor Android project, Firebase CLI, Python
-3.12, and `ffmpeg` for the media service.
+Prerequisites: Node.js 22.12+ (below 23), Python 3.12, `ffmpeg`, and Java 21
+plus the Android SDK for the Capacitor project. PostgreSQL is needed only for the
+backend integration suites.
 
 ```powershell
 npm ci
 npm --prefix functions ci
-npm test
-npm run build
-npm --prefix functions run build
-firebase emulators:start --only auth,functions,firestore,hosting,storage
+python -m pip install -r execution/requirements.txt
+
+npm test                                   # frontend unit/component tests
+npx tsc --noEmit                           # frontend types
+npm --prefix functions test                # backend tests
+npm --prefix functions run build           # backend TypeScript build
+python -B -m unittest discover -s execution -p "test_*.py"
+npm run build                              # production website
+npm run test:browser                       # Chromium + WebKit flows (npx playwright install chromium webkit)
 ```
 
-Run Vite separately with `npm run dev`. The media service has its own setup in
-[`execution/DEPLOYMENT.md`](execution/DEPLOYMENT.md). Gemini and email credentials
-belong in backend secrets, never in `.env.local` or a `VITE_*` variable.
+The four PostgreSQL integration suites run when `HAEVN_TEST_DATABASE_URL`,
+`HAEVN_AUTH_TEST_DATABASE_URL`, `HAEVN_DATA_TEST_DATABASE_URL` and
+`HAEVN_MEDIA_TEST_DATABASE_URL` point at disposable databases (CI provides
+them). Run Vite with `npm run dev`.
 
-## Legacy data migration
+**Credentials never use a `VITE_` prefix.** Every `VITE_*` value can be compiled
+into the public website; the Vite config refuses to start when a server-only
+credential (Gemini, Resend, secrets, peppers) uses that prefix. Put
+`GEMINI_API_KEY`, `RESEND_API_KEY` and similar values in the server
+`runtime.env`.
 
-The migration is read-only unless `--apply` is explicitly supplied:
+## Release process
 
-```powershell
-npm run migrate:firestore -- --project gen-lang-client-0636949609
-$env:CHILD_LOGIN_PEPPER = "the-same-secret-used-by-functions"
-npm run migrate:firestore -- --project gen-lang-client-0636949609 --apply
-```
+CI ([`deploy.yml`](.github/workflows/deploy.yml)) verifies the frontend, backend,
+Python service, Android build and browser flows, then packages a source archive,
+website archive and SHA-256 manifest. It holds no server credentials and does
+not publish. Publishing follows the
+[Hostinger local migration runbook](docs/hostinger-local-migration.md): new
+immutable release directories and image tags, readiness and smoke checks on the
+preview, then an Nginx switch. A green CI run or a Git push alone does not change
+the live website.
 
-Take a Firestore export first and review the dry-run counts. The migration
-accepts legacy four-to-six-digit child and parent PINs. It is safe to retry and
-writes its completion marker only after normalized writes succeed. At that final
-step it scrubs embedded PIN fields, rewrites the embedded member list without
-credential fields, and deletes `families/{familyId}/private/secrets`; other
-legacy application data is retained for rollback.
+## Family data operations
 
-Before deploying the current rules and client, also run this migration on
-families already migrated to schema version 2. It transactionally moves nonempty
-legacy `videos/{videoId}.comments` into adult-only `videoNotes/{videoId}` and
-removes that field from the child-readable video. This privacy pass runs before
-the completed-v2 skip check. A new client hiding the notes is not sufficient to
-protect old database records. Review the dry run, apply after backup, and repeat
-the dry run to confirm no note moves remain.
+Family owners have a server-enforced self-service deletion flow in the Settings
+danger zone. It requires an exact typed confirmation, rejects deletion while
+another active adult remains, quarantines the family, removes child accounts and
+all known family data/media in capped batches, and deletes the owner account only
+after cleanup succeeds.
 
-Family owners also have a server-enforced self-service deletion flow in the
-Settings danger zone. It requires an exact typed confirmation, rejects deletion
-while another active adult remains, quarantines the family, removes child Auth
-accounts and all known family data/media with capped batches, and deletes the
-owner Auth account only after cleanup succeeds.
+The owner-only **Reset Family Data** action removes content, history,
+subscriptions and stored media while keeping family identities and child
+credentials. It advances a monotonic family `contentGeneration` first, so stale
+offline clients and delayed work cannot recreate removed content.
 
-The owner-only Reset Family Data action is also server-orchestrated and safe to
-retry: it removes content, history, subscriptions, and stored media while
-retaining family identities and child credentials. A reset advances a monotonic
-family `contentGeneration` before cleanup. Firestore rules and backend
-transactions reject old-generation writes, deletes, playback queues,
-subscription refreshes, and delayed notification work so an offline client
-cannot recreate the content that was just removed.
+## Further documentation
 
-## Production operations
-
-See [`docs/production-readiness.md`](docs/production-readiness.md) for provider
-setup, secrets, deployment order, verification, physical-device gates, migration, and
-rollback. API request/response contracts are in
-[`docs/backend-api-contract.md`](docs/backend-api-contract.md).
-
-The latest local audit results and remaining real-device/release checks are in
-[`docs/audit-2026-09-05.md`](docs/audit-2026-09-05.md).
+- [Hostinger local migration and release runbook](docs/hostinger-local-migration.md) (current)
+- [Backup and restore](deploy/hostinger/BACKUP.md)
+- [Backend API contract](docs/backend-api-contract.md)
+- [Media service deployment](execution/DEPLOYMENT.md)
+- [September 5 audit](docs/audit-2026-09-05.md)
+- [Legacy Firebase operations](docs/hostinger-operations.md) and
+  [production readiness (historical design)](docs/production-readiness.md)

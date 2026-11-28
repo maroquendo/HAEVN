@@ -50,6 +50,31 @@ existing signing registration and the same web OAuth client used by the server.
 No iOS project is present in this checkout. These SDK files do not require a new
 billing account; do not treat an Android compile check as a successful device login.
 
+## Go/no-go preflight
+
+`execution/cutover_preflight.py` performs read-only checks from any machine:
+DNS against the VPS address, TLS validity and expiry, API readiness, media
+health, hidden `/internal/` routes, cache headers for the entry HTML, hashed
+assets and service worker, and (with `--check-google-oauth`) whether Google
+accepts the origin's `/api/auth/callback/google` redirect. It exits non-zero
+on any failure and prints no secrets.
+
+```powershell
+# Preview (before cutover)
+python execution/cutover_preflight.py --origin https://haevn-preview.srv1306301.hstgr.cloud --check-google-oauth
+# Production (after DNS change)
+python execution/cutover_preflight.py --origin https://gotohaevn.com `
+  --hostnames gotohaevn.com www.gotohaevn.com --expected-host srv1306301.hstgr.cloud --check-google-oauth
+```
+
+Status recorded 2026-11-28: preview passed all infrastructure checks, but Google
+still returned `redirect_uri_mismatch` for the preview callback.
+`gotohaevn.com` and `www` still resolve to Firebase Hosting (`199.36.158.100`)
+and serve the September 6 release. The Firebase apex certificate is now valid.
+
+The preflight complements, and does not replace, `smoke_local.py` and real
+parent/child sign-in on devices.
+
 ## Initial migration and cutover
 
 1. Back up the old release, runtime secrets, media and database. Export Firebase

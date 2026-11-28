@@ -65,8 +65,23 @@ function pwaAssetInjectorPlugin() {
   };
 }
 
+// Every VITE_* value can be compiled into the public website bundle. Refuse to
+// build or serve when a server-only credential has been given that prefix.
+const SERVER_ONLY_CLIENT_VARIABLE = /^VITE_.*(GEMINI|RESEND|SECRET|PASSWORD|PRIVATE|PEPPER|SERVICE_ACCOUNT|ADMIN)/;
+
+export const assertNoServerSecretsInClientEnv = (env: Record<string, string>) => {
+  const offending = Object.keys(env).filter(name => SERVER_ONLY_CLIENT_VARIABLE.test(name) && env[name]);
+  if (offending.length) {
+    throw new Error(
+      `Server-only credentials must not use the VITE_ prefix: ${offending.join(', ')}. ` +
+      'Move them to backend secrets (for example GEMINI_API_KEY in the Hostinger runtime.env).'
+    );
+  }
+};
+
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, '.', '');
+  assertNoServerSecretsInClientEnv(env);
   return {
     base: './', // Important for Capacitor - use relative paths
     build: {

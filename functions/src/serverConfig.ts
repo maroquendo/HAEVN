@@ -2,7 +2,8 @@ import path from 'node:path';
 
 export const validateStandaloneEnvironment = (environment: NodeJS.ProcessEnv = process.env) => {
   const projectId = 'haevn-hostinger';
-  if (!environment.DATABASE_URL?.startsWith('postgresql://')) throw new Error('DATABASE_URL must identify the dedicated PostgreSQL database.');
+  // node-postgres accepts both URI schemes; the runtime example uses postgres://.
+  if (!/^postgres(ql)?:\/\//.test(environment.DATABASE_URL || '')) throw new Error('DATABASE_URL must identify the dedicated PostgreSQL database.');
   if (!environment.BETTER_AUTH_SECRET || environment.BETTER_AUTH_SECRET.length < 32) throw new Error('BETTER_AUTH_SECRET must have at least 32 characters.');
   if (!environment.MEDIA_INTERNAL_API_SECRET || environment.MEDIA_INTERNAL_API_SECRET.length < 32) throw new Error('MEDIA_INTERNAL_API_SECRET must have at least 32 characters.');
   if (environment.REQUIRE_APP_CHECK === 'true') throw new Error('Google App Check is unavailable in the local deployment.');
