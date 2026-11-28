@@ -75,6 +75,25 @@ and serve the September 6 release. The Firebase apex certificate is now valid.
 The preflight complements, and does not replace, `smoke_local.py` and real
 parent/child sign-in on devices.
 
+### Preview release record — 2026-11-28
+
+- Release `20261128-local-04`, source commit `7f2e27e` (CI run 46125390518
+  green, including PostgreSQL suites, Android build and browser flows).
+- Images `haevn-api:20261128-local-04` (`e7daccec1b17`, better-auth 1.7.28) and
+  `haevn-media:20261128-local-04` (`32495aba0841`, yt-dlp 2026.11.23).
+- Website `/opt/haevn/web/20261128-preview-04`, entry asset `index-vN6att-8.js`.
+- Pre-deploy backup `/opt/haevn/backups/local/20261128T081912Z`. Previous Nginx
+  file kept at `/opt/haevn/nginx-haevn-preview.before-20261128-local-04.conf`.
+- Rollback: `HAEVN_RELEASE=20260909-local-03 docker compose -f compose.local.yml up -d --no-build --wait`
+  from `/opt/haevn/releases/20260909-local-03/deploy/hostinger`, restore the saved
+  Nginx file, `nginx -t`, reload.
+- Verified: preflight infrastructure checks, `smoke_local.py` (all six checks,
+  cleanup complete), and the new `/api/auth/error` page. Google OAuth still
+  returned `redirect_uri_mismatch`.
+- Observed: the legacy Firebase-backed `haevn-api-1` container (production API
+  for `gotohaevn.com`) has reported unhealthy for about five weeks because its
+  Firestore readiness check times out.
+
 ## Initial migration and cutover
 
 1. Back up the old release, runtime secrets, media and database. Export Firebase
