@@ -182,7 +182,35 @@ router.get('/api/auth/google/complete', asyncRoute(async (request, response) => 
 }));
 
 router.get('/api/auth/popup.js', (_request, response) => {
-  response.type('application/javascript').send("'use strict';const data=JSON.parse(document.getElementById('haevn-auth-data').textContent);if(window.opener){window.opener.postMessage(data.payload,data.origin);window.close();}");
+  response.type('application/javascript').send("'use strict';const data=JSON.parse(document.getElementById('haevn-auth-data').textContent);if(window.opener){for(const origin of (data.origins||[data.origin])){try{window.opener.postMessage(data.payload,origin);}catch(error){}}window.close();}");
+});
+
+// Better Auth redirects OAuth failures (expired or mismatched state, a
+// cancelled consent screen, an unlinked account) to `${basePath}/error`.
+// Without this route the browser showed the API's raw JSON 404.
+const googleSignInErrors: Record<string, string> = {
+  state_mismatch: 'Google sign-in expired or was started in another window. Please try again.',
+  state_not_found: 'Google sign-in expired or was started in another window. Please try again.',
+  please_restart_the_process: 'Google sign-in expired or was started in another window. Please try again.',
+  access_denied: 'Google sign-in was cancelled.',
+  account_not_linked: 'This Google account is not linked to a HAEVN parent account. Sign in with your email and password first.',
+  unable_to_link_account: 'This Google account is not linked to a HAEVN parent account. Sign in with your email and password first.',
+  signup_disabled: 'No HAEVN parent account uses this Google account yet.',
+  unable_to_create_user: 'No HAEVN parent account uses this Google account yet.',
+};
+
+router.get('/api/auth/error', (request, response) => {
+  const code = String(request.query.error || '');
+  const reason = /^[a-z_]{1,64}$/.test(code) ? code : 'unknown';
+  const message = googleSignInErrors[reason] || 'Google sign-in did not finish. Please try again.';
+  // The popup's opener origin is unknown here, so address each configured
+  // HTTPS website origin; postMessage delivers only to the matching one.
+  const origins = [...new Set([config.appBaseUrl, ...config.corsOrigins])].filter(origin => origin.startsWith('https://'));
+  const serialized = JSON.stringify({ payload: { type: 'haevn-auth', error: message, reason }, origins }).replaceAll('<', '\\u003c');
+  const appLink = new URL('/', config.appBaseUrl).href;
+  response.status(400);
+  response.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'");
+  response.type('html').send(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HAEVN sign-in</title><p>${message}</p><p><a href="${appLink}">Return to HAEVN</a></p><script id="haevn-auth-data" type="application/json">${serialized}</script><script src="/api/auth/popup.js" defer></script>`);
 });
 
 export default router;
